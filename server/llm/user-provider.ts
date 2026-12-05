@@ -11,6 +11,7 @@ import { LLMRequestError } from "./errors";
 import { createRoutedProvider, type RoutedCandidate } from "./routing";
 import { clearRelayHealth, markRelaySuccess } from "./relay-health";
 import { getRelayFailoverPolicy } from "./relay-failover-policy";
+import { normalizeLlmServiceTier, supportsRelayServiceTier, type LlmServiceTier } from "../../shared/llm-service-tier";
 import type { LLMProvider } from "./types";
 
 type Config = Awaited<ReturnType<typeof db.getLlmConfigsByUserId>>[number];
@@ -23,6 +24,7 @@ export type SingleProviderInput = {
   baseUrl?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort | null;
+  serviceTier?: LlmServiceTier | null;
   /** Compatibility input: blank model follows the same saved-null inheritance in all probes. */
   allowEmptyModel?: boolean;
 };
@@ -32,7 +34,7 @@ export type SingleProviderResolution = {
   relayEnabled?: boolean;
   maxAttempts: 1 | 2;
 };
-type EffectiveOverrides = Pick<SingleProviderInput, "apiKey" | "baseUrl" | "model" | "reasoningEffort" | "allowEmptyModel">;
+type EffectiveOverrides = Pick<SingleProviderInput, "apiKey" | "baseUrl" | "model" | "reasoningEffort" | "serviceTier" | "allowEmptyModel">;
 const providerCache = new Map<string, { provider: LLMProvider; cachedAt: number }>();
 const CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHE_ENTRIES = 200;
@@ -131,7 +133,9 @@ async function buildEffective(
   if (!model && overrides.allowEmptyModel && sameName(providerName, "Ollama")) model = "llama3";
   const reasoning = resolveReasoningConfig(parent?.extraConfig, relayExtra(relay, overrides));
   const dynamic = sameName(providerName, "DeepSeek") && readConfiguredDeepSeekDynamicRouting(parent?.extraConfig);
-  const settings = { providerName, apiKey, baseUrl, model, systemMessage: parent?.systemMessage, relayId: relay?.id };
+  const rawServiceTier = overrides.serviceTier !== undefined ? overrides.serviceTier : relay?.serviceTier;
+  const serviceTier = supportsRelayServiceTier(providerName) ? normalizeLlmServiceTier(rawServiceTier) : null;
+  const settings = { providerName, apiKey, baseUrl, model, systemMessage: parent?.systemMessage, relayId: relay?.id, serviceTier };
   const fingerprint = createHash("sha256").update(JSON.stringify({ settings, reasoning, dynamic })).digest("hex");
   const key = `${userId}:${providerName.toLowerCase()}:${fingerprint}`;
   let cached = providerCache.get(key);
@@ -235,6 +239,7 @@ export async function resolveSingleProviderForUser(input: SingleProviderInput): 
     baseUrl: input.baseUrl,
     model: input.model,
     reasoningEffort: input.reasoningEffort,
+    serviceTier: input.serviceTier,
     allowEmptyModel: input.allowEmptyModel,
   };
   const provider = await buildEffective(input.userId, providerName, parent, savedRelay, overrides);
@@ -252,9 +257,14 @@ export async function resolveSingleProviderForUser(input: SingleProviderInput): 
     const actualBaseUrl = actualSummary?.baseUrl ?? (input.baseUrl !== undefined ? input.baseUrl.trim() : savedRelay?.baseUrl ?? parent?.baseUrl);
     const savedModel = savedSummary?.model ?? savedRelay?.model ?? parent?.model;
     const actualModel = actualSummary?.model ?? (input.model !== undefined ? input.model.trim() : savedRelay?.model ?? parent?.model);
+    const savedTier = supportsRelayServiceTier(providerName) ? normalizeLlmServiceTier(savedRelay?.serviceTier) : null;
+    const actualTier = supportsRelayServiceTier(providerName)
+      ? normalizeLlmServiceTier(input.serviceTier !== undefined ? input.serviceTier : savedRelay?.serviceTier)
+      : null;
     matches = (!input.apiKey?.trim() || input.apiKey.trim() === savedKey)
       && actualBaseUrl === savedBaseUrl
-      && actualModel === savedModel
+      && actualModel === actualModel && actualModel === savedModel
+      && actualTier === savedTier
       && JSON.stringify(actualReasoning) === JSON.stringify(savedReasoning);
   }
   const hasSaved = Boolean(savedRelay || parent?.apiKey || hasSavedOllama);

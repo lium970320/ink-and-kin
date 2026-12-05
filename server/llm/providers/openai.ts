@@ -5,7 +5,17 @@ import { providerResponseError, providerPayloadError, assertNoSafetyRefusal } fr
 import { readOpenAiUsage } from "../provider-usage";
 import { assertReasoningSupported, type ReasoningConfig } from "../reasoning";
 import { getTextContent, type LLMMessage, type LLMOptions, type LLMProvider, type LLMContentPart, type LLMInvokeDetailedResult, type LLMToolCall } from "../types";
+import { normalizeLlmServiceTier, type LlmServiceTier } from "../../../shared/llm-service-tier";
 import { parseSSEData } from "../sse";
+
+/** 仅在 TLS 握手完成前就遭遇连接重置时返回 true，此时请求头和正文尚未发出，安全可重连一次。 */
+export function isPreTlsConnectionReset(error: unknown): boolean {
+  const err = error as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } } | null;
+  const code = err?.cause?.code ?? err?.code;
+  if (code !== "ECONNRESET") return false;
+  const msg = String(err?.cause?.message ?? err?.message ?? "");
+  return /before secure TLS connection was established/i.test(msg);
+}
 
 function toOpenAIContent(content: string | LLMContentPart[]): any {
   if (typeof content === "string") return content;
@@ -72,7 +82,7 @@ export class OpenAIProvider implements LLMProvider {
     private systemMessage?: string,
     public readonly maxAttempts = 3,
     private readonly reasoning?: ReasoningConfig,
-    private readonly requestConfig: { thinking?: "enabled" | "disabled"; openCodeCompatibility?: boolean; xHighAlias?: "xhigh" | "max" } = {},
+    private readonly requestConfig: { thinking?: "enabled" | "disabled"; openCodeCompatibility?: boolean; xHighAlias?: "xhigh" | "max"; serviceTier?: LlmServiceTier | null } = {},
   ) {}
 
   get supportsReasoningEffort() { return this.requestConfig.thinking !== "disabled" && !this.requestConfig.openCodeCompatibility; }
@@ -124,6 +134,7 @@ export class OpenAIProvider implements LLMProvider {
       } : {}),
       ...(options?.topP !== undefined ? { top_p: options.topP } : {}),
       ...(this.requestConfig.thinking && !this.requestConfig.openCodeCompatibility ? { extra_body: { thinking: { type: options?.disableThinking ? "disabled" : this.requestConfig.thinking } } } : {}),
+      ...(normalizeLlmServiceTier(this.requestConfig.serviceTier) ? { service_tier: normalizeLlmServiceTier(this.requestConfig.serviceTier) } : {}),
       ...(options?.reasoningMaxTokens && !options.disableThinking && !this.requestConfig.openCodeCompatibility ? { reasoning: { max_tokens: options.reasoningMaxTokens } } : reasoning?.mode === "effort" ? { reasoning_effort: reasoning.effort === "xhigh" ? this.requestConfig.xHighAlias ?? (this.name.toLowerCase() === "openai" ? "xhigh" : "max") : reasoning.effort } : {}),
       ...(!this.requestConfig.openCodeCompatibility && this.requestConfig.thinking !== "enabled" && reasoning?.mode !== "effort" && !options?.reasoningMaxTokens ? { ...(options?.frequencyPenalty !== undefined ? { frequency_penalty: options.frequencyPenalty } : {}), ...(options?.presencePenalty !== undefined ? { presence_penalty: options.presencePenalty } : {}) } : {}),
       ...(stream ? { stream: true, ...(options?.onUsage ? { stream_options: { include_usage: true } } : {}) } : {}),
@@ -134,20 +145,33 @@ export class OpenAIProvider implements LLMProvider {
     return (await this.invokeDetailed(messages, options)).text;
   }
 
+  private async fetchWithPreTlsRetry(url: string, body: string, scope: ReturnType<typeof requestScope>, options?: LLMOptions): Promise<Response> {
+    const send = () => fetch(url, {
+      method: "POST",
+      redirect: "error",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.apiKey}` },
+      body,
+      signal: scope.signal,
+    });
+    scope.check();
+    options?.onAttempt?.();
+    try {
+      return await send();
+    } catch (error) {
+      if (!scope.signal?.aborted && isPreTlsConnectionReset(error)) {
+        scope.check();
+        return await send();
+      }
+      throw error;
+    }
+  }
+
   async invokeDetailed(messages: LLMMessage[], options?: LLMOptions): Promise<LLMInvokeDetailedResult> {
     const url = `${this.baseUrl.replace(/\/+$/, "")}/chat/completions`;
     const scope = requestScope(options?.signal, options?.requestTimeoutMs);
     try {
       const body = this.buildBody(messages, options, options?.streamResponse === true);
-      scope.check();
-      options?.onAttempt?.();
-      const response = await fetch(url, {
-        method: "POST",
-        redirect: "error",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.apiKey}` },
-        body,
-        signal: scope.signal,
-      });
+      const response = await this.fetchWithPreTlsRetry(url, body, scope, options);
       if (!response.ok) throw await providerResponseError(response);
       if (response.headers.get("content-type")?.includes("text/event-stream")) {
         return await this.readDetailedStream(response, options);
@@ -218,17 +242,8 @@ export class OpenAIProvider implements LLMProvider {
     const url = `${this.baseUrl.replace(/\/+$/, "")}/chat/completions`;
     const scope = requestScope(options?.signal, options?.requestTimeoutMs);
     try {
-    const body = this.buildBody(messages, options, true); scope.check(); options?.onAttempt?.();
-    const response = await fetch(url, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body,
-      signal: scope.signal,
-    });
+    const body = this.buildBody(messages, options, true);
+    const response = await this.fetchWithPreTlsRetry(url, body, scope, options);
 
     if (!response.ok) throw await providerResponseError(response);
 

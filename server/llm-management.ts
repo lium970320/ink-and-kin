@@ -7,6 +7,7 @@ import {
   LLM_ENDPOINT_NOT_ALLOWED, parseLlmBaseUrl,
 } from "./llm/user-provider";
 import { defaultUserProviderUrl } from "./llm/user-provider-factory";
+import { normalizeLlmServiceTier, supportsRelayServiceTier, type LlmServiceTier } from "../shared/llm-service-tier";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 const reasoning = new Set(["low", "medium", "high", "xhigh"]);
@@ -89,7 +90,9 @@ export async function listUserLlmProviders(userId: number) {
       reasoningEffort: extra.reasoningEffort === null ? null : typeof extra.reasoningEffort === "string" && reasoning.has(extra.reasoningEffort) ? extra.reasoningEffort : summary.reasoningEffort ?? null,
       dynamicRouting: name.toLowerCase() === "deepseek" && extra.deepseekDynamicRouting === true,
       relays: stations.map(relay => ({ id: relay.id, relayName: relay.relayName, priority: relay.priority, enabled: relay.enabled,
-        baseUrl: relay.baseUrl, model: relay.model, reasoningEffort: relay.reasoningEffort, apiKeyConfigured: !!relay.apiKey, apiKeyHint: relay.apiKeyHint ?? null })),
+        baseUrl: relay.baseUrl, model: relay.model, reasoningEffort: relay.reasoningEffort,
+        serviceTier: normalizeLlmServiceTier(relay.serviceTier),
+        apiKeyConfigured: !!relay.apiKey, apiKeyHint: relay.apiKeyHint ?? null })),
     };
   });
 }
@@ -121,11 +124,15 @@ export async function saveUserLlmConfig(userId: number, input: {
 export async function saveUserLlmRelay(userId: number, input: {
   id?: number; providerName: string; relayName: string; priority: number; enabled: boolean;
   apiKey?: string; baseUrl?: string; model?: string; reasoningEffort?: ReasoningEffort | null;
+  serviceTier?: LlmServiceTier | null;
 }) {
   try {
     const { apiKey, ...fields } = input;
     const name = providerName(input.providerName);
     const url = baseUrl(name, input.baseUrl);
+    const serviceTier = input.serviceTier === undefined
+      ? undefined
+      : supportsRelayServiceTier(name) ? normalizeLlmServiceTier(input.serviceTier) : null;
     if (!registered(name)) {
       const relays = await db.getLlmRelaysByUserId(userId, name);
       const before = relays.find(relay => relay.id === input.id);
@@ -133,6 +140,7 @@ export async function saveUserLlmRelay(userId: number, input: {
     }
     const id = await db.saveLlmRelayConfig(userId, { ...fields, providerName: name, ...await encryptedKey(apiKey),
       ...(url !== undefined ? { baseUrl: url } : {}), ...(input.model !== undefined ? { model: optionalText(input.model) } : {}),
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
     });
     invalidateUserProviderCache(userId); return { id };
   } catch (error) {

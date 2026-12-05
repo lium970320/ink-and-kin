@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { LLM_SERVICE_TIERS } from "../shared/llm-service-tier";
 import { llmService } from "./llm";
 import { parseLlmBaseUrl, resolveSingleProviderForUser } from "./llm/user-provider";
 import { LLMRequestError, safeLLMError } from "./llm/errors";
@@ -13,6 +14,7 @@ export const llmProbeInput = z.object({
     "API 地址须为无内嵌凭据、查询参数或片段的 HTTP 或 HTTPS 地址。").optional(),
   model: z.string().trim().max(128).optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).nullable().optional(),
+  serviceTier: z.enum(LLM_SERVICE_TIERS).nullable().optional(),
 });
 type ProbeInput = z.infer<typeof llmProbeInput>;
 

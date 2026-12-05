@@ -18,6 +18,7 @@ import { qqOperation } from "./channels/qq/router";
 import { contextProcedures } from './chat/context-router';
 import { changeContext } from './chat/context-state';
 import { llmProbeInput, testUserLlmConnection, listUserLlmModels } from "./llm-probes";
+import { LLM_SERVICE_TIERS } from "../shared/llm-service-tier";
 import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
@@ -1815,6 +1816,7 @@ export const appRouter = router({
       priority: z.number().int().min(-10000).max(10000), enabled: z.boolean().default(true),
       apiKey: z.string().max(512).optional(), baseUrl: z.string().max(512).optional(), model: z.string().max(128).optional(),
       reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).nullable().optional(),
+      serviceTier: z.enum(LLM_SERVICE_TIERS).nullable().optional(),
     })).mutation(({ ctx, input }) => {  return saveUserLlmRelay(ctx.user.id, input); }),
 
     deleteRelay: protectedProcedure.input(z.object({ id: z.number().int().positive() }))

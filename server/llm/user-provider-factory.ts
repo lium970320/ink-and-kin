@@ -5,7 +5,8 @@ import { DifyProvider } from "./providers/dify";
 import { readReasoningConfig, type ReasoningConfig } from "./reasoning";
 import { deepSeekProviderForPurpose } from "./deepseek-routing";
 import type { LLMOptions, LLMProvider, LLMPurpose } from "./types";
-export type UserProviderConfig = { providerName: string; apiKey?: string | null; baseUrl?: string | null; model?: string | null; systemMessage?: string | null; extraConfig?: unknown; relayId?: number };
+import type { LlmServiceTier } from "../../shared/llm-service-tier";
+export type UserProviderConfig = { providerName: string; apiKey?: string | null; baseUrl?: string | null; model?: string | null; systemMessage?: string | null; extraConfig?: unknown; relayId?: number; serviceTier?: LlmServiceTier | null };
 const DEFAULTS: Record<string, [string, string]> = {
   openai: ["https://api.openai.com/v1", "gpt-4o"], claude: ["https://api.anthropic.com", "claude-sonnet-4-6"],
   deepseek: ["https://api.deepseek.com/v1", "deepseek-chat"], "deepseek-flash": ["https://api.deepseek.com/v1", "deepseek-v4-flash"], "deepseek-pro": ["https://api.deepseek.com/v1", "deepseek-v4-pro"],
@@ -45,7 +46,11 @@ export function createUserConfiguredLlmProvider(config: UserProviderConfig, reas
     else {
       const deepseek = key.startsWith("deepseek"); const flash = key === "deepseek-flash";
       provider = new OpenAIProvider(config.providerName, config.apiKey, baseUrl, model, config.systemMessage || undefined, key === "atlas" ? 1 : 3,
-        reasoning, { ...(deepseek ? { thinking: flash ? "disabled" : "enabled", openCodeCompatibility: isOpenCodeZenEndpoint(baseUrl) } : {}), xHighAlias: key === "openai" ? "xhigh" : "max" });
+        reasoning, {
+          ...(deepseek ? { thinking: flash ? "disabled" : "enabled", openCodeCompatibility: isOpenCodeZenEndpoint(baseUrl) } : {}),
+          xHighAlias: key === "openai" ? "xhigh" : "max",
+          ...(config.serviceTier ? { serviceTier: config.serviceTier } : {}),
+        });
     }
   }
   if (config.relayId !== undefined) { const id = config.relayId; const base = provider; provider = new Proxy(base, { get(target, key) { if (key === "getRelayId") return () => id; const value = Reflect.get(target, key, target); return typeof value === "function" ? value.bind(target) : value; } }); }

@@ -1,4 +1,5 @@
 import { requestModelList } from "../model-list";
+import { isPreTlsConnectionReset } from "./openai";
 import { readClaudeUsage } from "../provider-usage";
 import { assertNoSafetyRefusal, classifyLLMError, providerPayloadError, safeLLMError } from "../errors";
 import { configuredEffort, normalizeReasoningEffort, type ReasoningConfig } from "../reasoning";
@@ -117,17 +118,26 @@ export class ClaudeProvider implements LLMProvider {
   }
   private async post(messages: LLMMessage[], options: LLMOptions | undefined, stream: boolean, scope: ReturnType<typeof requestScope>) {
     const reasoning = this.effectiveReasoning(options); let adaptive = resolveClaudeThinkingMode(this.model) === "adaptive";
-    const send = () => {
+    const send = async () => {
       const body = this.buildBody(messages, options, stream, adaptive);
-      scope.check();
-      options?.onAttempt?.();
-      return fetch(`${this.baseUrl.replace(/\/+$/, "")}/v1/messages`, {
+      const fire = () => fetch(`${this.baseUrl.replace(/\/+$/, "")}/v1/messages`, {
         method: "POST",
         redirect: "error",
         headers: { "Content-Type": "application/json", "x-api-key": this.apiKey, "anthropic-version": "2023-06-01" },
         body,
         signal: scope.signal,
       });
+      scope.check();
+      options?.onAttempt?.();
+      try {
+        return await fire();
+      } catch (error) {
+        if (!scope.signal?.aborted && isPreTlsConnectionReset(error)) {
+          scope.check();
+          return await fire();
+        }
+        throw error;
+      }
     };
     let response = await send();
     if (!response.ok) {

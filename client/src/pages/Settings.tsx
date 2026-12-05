@@ -23,6 +23,7 @@ import {
   RefreshCw, Terminal, Copy, ExternalLink, Plus, Sparkles, Smartphone,
 } from "lucide-react";
 import { SPRING_SNAPPY } from "@/components/ui/motion";
+import { normalizeLlmServiceTier, supportsRelayServiceTier, type LlmServiceTier } from "@shared/llm-service-tier";
 import { toast } from "sonner";
 
 // ─── TAB CONFIG ──────────────────────────────────────────────────────────────
@@ -92,8 +93,17 @@ type ProviderRelaySummary = {
   model?: string | null;
   /** 这一站自己的「思考程度」；null/缺省 = 沿用供应商默认。 */
   reasoningEffort?: string | null;
+  /** 这一站可选的通用生成速度档位；null = 跟随网关默认。 */
+  serviceTier?: LlmServiceTier | null;
   apiKeyConfigured: boolean;
 };
+
+const SERVICE_TIER_OPTIONS: Array<{ value: LlmServiceTier | null; label: string }> = [
+  { value: null, label: "跟随网关" },
+  { value: "default", label: "标准" },
+  { value: "fast", label: "Fast" },
+  { value: "ultrafast", label: "Ultrafast" },
+];
 
 /** 思考程度档位；null = 不设置（沿用供应商默认/上游默认）。 */
 type ReasoningEffortValue = "low" | "medium" | "high" | "xhigh";
@@ -226,6 +236,10 @@ function RelayConfigEditor({
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortValue | null>(
     (relay?.reasoningEffort as ReasoningEffortValue) ?? null,
   );
+  const [serviceTier, setServiceTier] = useState<LlmServiceTier | null>(
+    normalizeLlmServiceTier(relay?.serviceTier),
+  );
+  const showServiceTier = supportsRelayServiceTier(provider.name);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [probeStatus, setProbeStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [expanded, setExpanded] = useState(!relay);
@@ -239,9 +253,10 @@ function RelayConfigEditor({
     setBaseUrl(relay?.baseUrl ?? "");
     setModel(relay?.model ?? "");
     setReasoningEffort((relay?.reasoningEffort as ReasoningEffortValue) ?? null);
+    setServiceTier(normalizeLlmServiceTier(relay?.serviceTier));
     setModels([]);
     setProbeStatus(null);
-  }, [relay?.id, relay?.relayName, relay?.priority, relay?.enabled, relay?.baseUrl, relay?.model, relay?.reasoningEffort, draftId, defaultName, defaultPriority]);
+  }, [relay?.id, relay?.relayName, relay?.priority, relay?.enabled, relay?.baseUrl, relay?.model, relay?.reasoningEffort, relay?.serviceTier, draftId, defaultName, defaultPriority]);
 
   const saveRelay = trpc.llmConfig.saveRelay.useMutation({
     onSuccess: () => {
@@ -286,6 +301,7 @@ function RelayConfigEditor({
     baseUrl,
     model,
     reasoningEffort,
+    serviceTier: showServiceTier ? serviceTier : null,
   });
   const modelOptions = model && !models.some(item => item.id === model)
     ? [{ id: model }, ...models]
@@ -357,6 +373,32 @@ function RelayConfigEditor({
             : `不设置＝沿用供应商默认${provider.reasoningEffort ? `（${provider.reasoningEffort}）` : "（上游默认）"}`}
         </p>
       )}
+      {showServiceTier && (
+        <div className="space-y-1.5">
+          <Label className="text-xs font-medium text-foreground/70">生成速度档位（可选）</Label>
+          <div className="flex flex-wrap gap-1.5">
+            {SERVICE_TIER_OPTIONS.map(option => {
+              const active = serviceTier === option.value;
+              return (
+                <button
+                  key={option.value ?? "inherit"}
+                  type="button"
+                  onClick={() => setServiceTier(option.value)}
+                  className={`h-7 rounded-lg border px-2.5 text-xs transition-colors cursor-pointer ${
+                    active
+                      ? "border-primary bg-primary/10 text-primary font-medium"
+                      : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground"
+                  }`}>
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            随中转站设置保存。实际速度与计费由所配置的服务商或中转网关决定。
+          </p>
+        </div>
+      )}
       <div className="rounded-lg border border-border/40 bg-muted/10 p-3 space-y-2">
         <div className="flex flex-wrap gap-2">
           <Button type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs"
@@ -406,6 +448,7 @@ function RelayConfigEditor({
             baseUrl,
             model,
             reasoningEffort,
+            serviceTier: showServiceTier ? serviceTier : null,
           })}
           disabled={saveRelay.isPending}>
           <Check className="mr-1 h-3.5 w-3.5" />
