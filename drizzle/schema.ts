@@ -302,6 +302,7 @@ export const llmProviderRelays = pgTable("llm_provider_relays", {
   baseUrl: varchar("baseUrl", { length: 512 }),
   model: varchar("model", { length: 128 }),
   reasoningEffort: varchar("reasoningEffort", { length: 16 }),
+  serviceTier: varchar("serviceTier", { length: 16 }),
   extraConfig: jsonb("extraConfig"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().notNull(),
@@ -479,6 +480,18 @@ export const sceneMemoryStates = pgTable("scene_memory_states", {
 
 export type SceneMemoryStateRow = typeof sceneMemoryStates.$inferSelect;
 export type InsertSceneMemoryStateRow = typeof sceneMemoryStates.$inferInsert;
+
+/**
+ * 场景消息出场人物证据缓存：按 messageId 级联清理，只记录单条场景消息提取的人物出场线索。
+ */
+export const sceneCastEvidence = pgTable("scene_cast_evidence", {
+  messageId: integer("messageId").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  sourceHash: varchar("sourceHash", { length: 32 }).notNull(),
+  facts: jsonb("facts").notNull(),
+});
+
+export type SceneCastEvidenceRow = typeof sceneCastEvidence.$inferSelect;
+export type InsertSceneCastEvidenceRow = typeof sceneCastEvidence.$inferInsert;
 
 /**
  * Applied-schema bookkeeping for `scripts/migrate.mjs`.

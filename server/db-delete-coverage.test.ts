@@ -52,7 +52,7 @@ function declaredTables(src: string): TableInfo[] {
 /** The tables a delete function removes, by their Drizzle variable name. */
 function tablesDeletedIn(fnName: string): Set<string> {
   const match = new RegExp(
-    `export async function ${fnName}\\([\\s\\S]*?\\n\\}\\n`,
+    `export async function ${fnName}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`,
   ).exec(db);
   if (!match) return new Set();
   return new Set(Array.from(match[0].matchAll(/tx\.delete\((\w+)\)/g)).map((m) => m[1]));
@@ -85,7 +85,7 @@ describe("deleting a user cleans up after them", () => {
   });
 
   it("runs in a transaction", () => {
-    const match = /export async function deleteUserAccount\([\s\S]*?\}\n/.exec(db);
+    const match = /export async function deleteUserAccount\([\s\S]*?\}\r?\n/.exec(db);
     expect(match?.[0]).toContain("withTransaction");
   });
 });
@@ -112,7 +112,7 @@ describe("deleting a persona cleans up after it", () => {
   });
 
   it("runs in a transaction", () => {
-    const match = /export async function deletePersona\([\s\S]*?\}\n/.exec(db);
+    const match = /export async function deletePersona\([\s\S]*?\}\r?\n/.exec(db);
     expect(match?.[0]).toContain("withTransaction");
   });
 });

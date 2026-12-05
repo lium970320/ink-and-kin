@@ -1,4 +1,4 @@
-import { eq, desc, and, or, sql, count, sum, gte, lte, ilike, asc, inArray, isNull, gt, type SQL } from "drizzle-orm";
+import { eq, desc, and, or, sql, count, sum, gte, lte, ilike, asc, inArray, isNull, gt, lt, type SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { TRPCError } from "@trpc/server";
 import type { UsageRecord, TokenSource } from "./llm/usage";
@@ -755,7 +755,7 @@ export async function getLlmRelaysByUserId(userId: number, providerName?: string
 export async function saveLlmRelayConfig(userId: number, data: {
   id?: number; providerName: string; relayName: string; priority: number; enabled: boolean;
   apiKey?: string; apiKeyHint?: string | null; baseUrl?: string | null; model?: string | null;
-  reasoningEffort?: string | null;
+  reasoningEffort?: string | null; serviceTier?: string | null;
 }) {
   const db = await getDb(); if (!db) throw new Error("DB not available");
   return db.transaction(async tx => {
@@ -764,7 +764,8 @@ export async function saveLlmRelayConfig(userId: number, data: {
     const fields = { relayName: data.relayName, priority: data.priority, enabled: data.enabled,
       ...(data.apiKey?.trim() ? { apiKey: data.apiKey, apiKeyHint: data.apiKeyHint ?? null } : {}),
       ...(data.baseUrl !== undefined ? { baseUrl: data.baseUrl } : {}), ...(data.model !== undefined ? { model: data.model } : {}),
-      ...(data.reasoningEffort !== undefined ? { reasoningEffort: data.reasoningEffort } : {}), updatedAt: new Date() };
+      ...(data.reasoningEffort !== undefined ? { reasoningEffort: data.reasoningEffort } : {}),
+      ...(data.serviceTier !== undefined ? { serviceTier: data.serviceTier } : {}), updatedAt: new Date() };
     if (data.id !== undefined) {
       const [existing] = await tx.select().from(llmProviderRelays).where(and(eq(llmProviderRelays.id, data.id), eq(llmProviderRelays.userId, userId))).limit(1);
       if (!existing || existing.llmConfigId !== parentId) throw new Error("LLM_RELAY_NOT_FOUND");
@@ -1801,6 +1802,70 @@ export async function getSceneConversationMessagesBySceneId(
   if (!db) return [];
   const row = await readSceneMemoryRow(db, personaId, userId, sceneId);
   return readSceneMessages(db, personaId, userId, sceneId, row?.startAfterMessageId ?? 0, limit);
+}
+
+export async function getSceneConversationContextStartMessageId(
+  personaId: number, userId: number, sceneId: number | null,
+): Promise<number> {
+  if (sceneId == null) return 0;
+  const db = await getDb();
+  if (!db) return 0;
+  const row = await readSceneMemoryRow(db, personaId, userId, sceneId);
+  return row?.startAfterMessageId ?? 0;
+}
+
+export type SceneHistoryMatch = {
+  term: string;
+  kind: "intro" | "user" | "leadIn";
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+};
+
+export function sceneHistoryEvidenceQuery(
+  personaId: number, userId: number, sceneId: number, beforeMessageId: number, boundary: number, words: readonly string[],
+): SQL {
+  const eligible = and(
+    eq(messages.personaId, personaId), eq(messages.userId, userId), eq(messages.sceneId, sceneId),
+    eq(messages.mode, "scene"),
+    lt(messages.id, beforeMessageId),
+    or(eq(messages.contextOverride, true), and(isNull(messages.contextOverride), gt(messages.id, boundary))),
+    sql`${messages.messageType} <> 'image'`,
+  );
+  return sql`
+    WITH eligible AS MATERIALIZED (
+      SELECT id, role, CASE WHEN role = 'assistant' THEN split_part(content, '[[SCENE_PROMPT]]', 1)
+        ELSE content END AS content FROM ${messages} WHERE ${eligible}
+    ), terms(term) AS (VALUES ${sql.join(words.map(word => sql`(${word}::text)`), sql`, `)}),
+    hits AS (
+      SELECT term, min(id) AS first_id, max(id) FILTER (WHERE role = 'user') AS last_user_id
+      FROM terms JOIN eligible ON strpos(lower(content), term) > 0 GROUP BY term
+    ), anchors AS (
+      SELECT term, first_id AS id, 'intro' AS kind FROM hits
+      UNION ALL SELECT term, last_user_id, 'user' FROM hits
+      UNION ALL
+      SELECT h.term, previous.id, 'leadIn' FROM hits h
+      JOIN eligible first_hit ON first_hit.id = h.first_id AND first_hit.role = 'assistant'
+      CROSS JOIN LATERAL (SELECT id, role FROM eligible WHERE id < h.first_id ORDER BY id DESC LIMIT 1) previous
+      WHERE previous.role = 'user'
+    )
+    SELECT a.term, a.kind, e.id, e.role, e.content FROM anchors a JOIN eligible e ON e.id = a.id
+    ORDER BY e.id
+  `;
+}
+
+export async function findSceneHistoryEvidence(
+  personaId: number, userId: number, sceneId: number, beforeMessageId: number, terms: readonly string[],
+): Promise<SceneHistoryMatch[]> {
+  const words = Array.from(new Set(terms.map(term => term.trim().toLowerCase())))
+    .filter(term => term.length >= 2 && term.length <= 32).slice(0, 8);
+  if (!words.length || !Number.isSafeInteger(beforeMessageId) || beforeMessageId <= 0) return [];
+  const database = await getDb();
+  if (!database) return [];
+  const boundary = await getSceneConversationContextStartMessageId(personaId, userId, sceneId);
+  const result = await database.execute(sceneHistoryEvidenceQuery(personaId, userId, sceneId, beforeMessageId, boundary, words));
+  if (await getSceneConversationContextStartMessageId(personaId, userId, sceneId) !== boundary) return [];
+  return result.rows as SceneHistoryMatch[];
 }
 
 export async function getSceneMessagesForImageContext(
