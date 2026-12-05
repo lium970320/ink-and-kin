@@ -225,8 +225,13 @@ export function registerMobileRoutes(app: Express) {
       messageIds: z.array(messageIdSchema).max(500).optional(),
       clearAll: z.boolean().optional(),
       deleteLinkedMemories: z.boolean().default(false),
+      resetRuntimeCaches: z.boolean().default(true),
     }).parse(req.body);
     if (!await db.getPersonaById(personaId, user.id)) { fail(res, 404, "角色不存在。"); return; }
+    if (!input.clearAll && (!input.messageIds || input.messageIds.length === 0)) {
+      fail(res, 400, "请选择要删除的消息。");
+      return;
+    }
     if (input.sceneId != null) {
       const scene = await db.getSceneById(input.sceneId);
       if (!scene || (!scene.isBuiltin && scene.userId !== user.id)) { fail(res, 404, "场景不存在。"); return; }
@@ -236,13 +241,10 @@ export function registerMobileRoutes(app: Express) {
         sceneId: input.sceneId,
         messageIds: input.clearAll ? undefined : input.messageIds,
         deleteLinkedMemories: input.deleteLinkedMemories,
-        resetRuntimeCaches: true,
+        resetRuntimeCaches: input.resetRuntimeCaches,
       });
-      res.json({ ok: true, ...result });
-      return;
-    }
-    if (!input.clearAll && (!input.messageIds || input.messageIds.length === 0)) {
-      fail(res, 400, "请选择要删除的消息。");
+      const { backupPath: _backupPath, ...safeResult } = result;
+      res.json({ ok: true, result: safeResult });
       return;
     }
     const result = await changeContext(
@@ -251,7 +253,12 @@ export function registerMobileRoutes(app: Express) {
       input.clearAll ? "clear" : "delete",
       { messageIds: input.messageIds, deleteLinkedMemories: input.deleteLinkedMemories },
     );
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, result });
+  }));
+
+  mobile.get("/scenes", authenticated(async (_req, res, { user }) => {
+    const scenes = await db.getScenes(user.id);
+    res.json({ ok: true, scenes });
   }));
 
   mobile.get("/scenes/:sceneId/detail", authenticated(async (req, res, { user }) => {
@@ -271,8 +278,13 @@ export function registerMobileRoutes(app: Express) {
     const sceneId = personaIdSchema.parse(req.params.sceneId);
     const input = z.object({
       personaId: personaIdSchema,
-      action: z.enum(["refresh_summary", "extract_facts", "update_summary", "add_fact", "remove_fact", "clear_memory"]),
-      summary: z.string().max(2000).optional(),
+      action: z.enum([
+        "update", "summarize", "extract_facts", "clear",
+        "refresh_summary", "update_summary", "add_fact", "remove_fact", "clear_memory",
+      ]),
+      summary: z.string().max(2000).nullable().optional(),
+      addUserFact: z.string().max(320).optional(),
+      removePinnedFactId: z.string().max(80).optional(),
       fact: z.string().max(320).optional(),
       factId: z.string().max(80).optional(),
     }).parse(req.body);
@@ -280,37 +292,49 @@ export function registerMobileRoutes(app: Express) {
     const scene = await db.getSceneById(sceneId);
     if (!scene || (!scene.isBuiltin && scene.userId !== user.id)) { fail(res, 404, "场景不存在。"); return; }
 
-    if (input.action === "refresh_summary") {
+    let addedCount = 0;
+    if (input.action === "summarize" || input.action === "refresh_summary") {
+      if (limited(res, String(user.id), RATE_LIMITS.llm)) return;
       await refreshSceneMemorySummary({ personaId: input.personaId, userId: user.id, sceneId });
     } else if (input.action === "extract_facts") {
+      if (limited(res, String(user.id), RATE_LIMITS.llm)) return;
+      const before = await db.getSceneMemoryStateSnapshot(input.personaId, user.id, sceneId);
+      const beforeCount = normalizeSceneMemoryCache(before?.cache)?.pinnedFacts.length ?? 0;
       await extractSceneConfirmedFacts({ personaId: input.personaId, userId: user.id, sceneId });
-    } else if (input.action === "update_summary") {
-      await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => ({
-        cache: {
-          ...(current.cache ?? buildInitialSceneMemoryCache()),
-          summary: input.summary?.trim() || null,
-          updatedAt: new Date().toISOString(),
-        },
-      }));
-    } else if (input.action === "add_fact" && input.fact?.trim()) {
-      const normalized = normalizeSceneMemoryPinnedFact({ fact: input.fact.trim(), source: "user", createdAt: new Date().toISOString() });
-      if (normalized) {
-        await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => {
-          const base = normalizeSceneMemoryCache(current.cache) ?? buildInitialSceneMemoryCache();
-          return { cache: { ...base, pinnedFacts: [...base.pinnedFacts, normalized].slice(-20), updatedAt: new Date().toISOString() } };
-        });
-      }
-    } else if (input.action === "remove_fact" && input.factId) {
+      const after = await db.getSceneMemoryStateSnapshot(input.personaId, user.id, sceneId);
+      const afterCount = normalizeSceneMemoryCache(after?.cache)?.pinnedFacts.length ?? 0;
+      addedCount = Math.max(0, afterCount - beforeCount);
+    } else if (input.action === "update" || input.action === "update_summary" || input.action === "add_fact" || input.action === "remove_fact") {
+      const factText = (input.addUserFact ?? input.fact)?.trim();
+      const removeId = input.removePinnedFactId ?? input.factId;
       await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => {
         const base = normalizeSceneMemoryCache(current.cache) ?? buildInitialSceneMemoryCache();
-        return { cache: { ...base, pinnedFacts: base.pinnedFacts.filter(f => f.id !== input.factId), updatedAt: new Date().toISOString() } };
+        let nextFacts = base.pinnedFacts;
+        if (removeId) {
+          nextFacts = nextFacts.filter(f => f.id !== removeId);
+        }
+        if (factText) {
+          const normalized = normalizeSceneMemoryPinnedFact({ fact: factText, source: "user", createdAt: new Date().toISOString() });
+          if (normalized) {
+            nextFacts = [...nextFacts, normalized].slice(-20);
+            addedCount = 1;
+          }
+        }
+        return {
+          cache: {
+            ...base,
+            ...(input.summary !== undefined ? { summary: input.summary?.trim() || null } : {}),
+            pinnedFacts: nextFacts,
+            updatedAt: new Date().toISOString(),
+          },
+        };
       });
-    } else if (input.action === "clear_memory") {
+    } else if (input.action === "clear" || input.action === "clear_memory") {
       await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, () => ({
         cache: buildInitialSceneMemoryCache(),
       }));
     }
     const memory = await db.getSceneMemoryStateSnapshot(input.personaId, user.id, sceneId);
-    res.json({ ok: true, memory });
+    res.json({ ok: true, success: true, memory, summary: memory?.cache?.summary ?? null, addedCount });
   }));
 }

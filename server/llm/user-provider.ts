@@ -263,7 +263,7 @@ export async function resolveSingleProviderForUser(input: SingleProviderInput): 
       : null;
     matches = (!input.apiKey?.trim() || input.apiKey.trim() === savedKey)
       && actualBaseUrl === savedBaseUrl
-      && actualModel === actualModel && actualModel === savedModel
+      && actualModel === savedModel
       && actualTier === savedTier
       && JSON.stringify(actualReasoning) === JSON.stringify(savedReasoning);
   }

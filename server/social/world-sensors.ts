@@ -338,6 +338,7 @@ async function fetchJsonWithTimeout(
       fetchImpl(url, {
         method: "GET",
         headers: { Accept: "application/json" },
+        redirect: "error",
         signal: requestSignal,
       }),
       timeoutPromise,
