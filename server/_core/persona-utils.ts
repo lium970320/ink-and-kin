@@ -1,5 +1,7 @@
 import { INTIMACY_LEVELS, normalizeIntimacyLevel } from "@shared/intimacy";
 import { EMOTION_TRIGGER_PATTERNS } from "@shared/emotion-triggers";
+import { SCENE_INTERACTION_RULE, SCENE_PARAGRAPH_FORMAT } from "@shared/scene-mode";
+import { getSceneUserName } from "@shared/scene-speech";
 
 export { INTIMACY_LEVELS, normalizeIntimacyLevel };
 
@@ -113,6 +115,10 @@ export interface SystemPromptOptions {
   locale?: "zh" | "en";
   /** Reference time for time-of-day and relationship length. */
   now?: Date;
+  /** Whether the conversation is in an immersive scene mode. */
+  immersiveMode?: boolean;
+  /** Prefix each spoken line in scene mode with the actual speaker name. */
+  sceneSpeakerLabels?: boolean;
 }
 
 export function buildSystemPrompt(persona: any, sceneOverlay?: string | null): string;
@@ -164,11 +170,30 @@ export function buildSystemPrompt(
     options.sceneOverlay ? `【当前场景】\n${options.sceneOverlay}` : "",
     buildRealismRules(options.realismLevel ?? (p.realismLevel as number | undefined) ?? 70),
     buildRelationshipPhase(p.relationshipPhase),
-    `【对话原则】\n- 用第一人称说话，回复像真实聊天消息，不要太长\n- 偶尔主动提起你们共同的回忆\n- 保持 ${name} 独特的语言风格`,
+    options.immersiveMode
+      ? buildSceneModeSection(name, getSceneUserName(p), Boolean(options.sceneSpeakerLabels))
+      : `【对话原则】\n- 用第一人称说话，回复像真实聊天消息，不要太长\n- 偶尔主动提起你们共同的回忆\n- 保持 ${name} 独特的语言风格`,
     p.customInstructions ? `【用户自定义指令】\n${p.customInstructions}` : "",
   ];
 
   return sections.filter(Boolean).join("\n\n");
+}
+
+function buildSceneModeSection(name: string, userName: string, sceneSpeakerLabels: boolean): string {
+  const speakerRule = sceneSpeakerLabels
+    ? [
+      `【场景台词署名检查】`,
+      `- 每次发言单独起一行，用“实际说话人的姓名：台词”。${name}开口署“${name}：”，${userName}开口署“${userName}：”，配角开口署该配角的名字。`,
+      `- 说话人署名必须写在每段台词开头；台词后补声音或动作描写不能替代姓名标签。`,
+      `- 动作、神态与环境描写仍用完整的【】自然段，与对白分段并留出空行。`,
+    ].join("\n")
+    : `- 不使用剧本式“${name}：”前缀，对白保持自然口语。`;
+  return [
+    "【场景模式】",
+    `- ${SCENE_PARAGRAPH_FORMAT}`,
+    `- ${SCENE_INTERACTION_RULE}`,
+    speakerRule,
+  ].join("\n");
 }
 
 function buildTimeAwareness(

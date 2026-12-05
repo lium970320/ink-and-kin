@@ -89,6 +89,8 @@ export const SCENE_VOICE_OVERRIDE_MARKER = "【本场嗓音覆盖】";
 
 export type SceneAppearanceOverride = { skin: boolean; voice: boolean };
 
+export const SCENE_CAST_CONTINUITY = "【场景人物与续写】场景卡和开场提要介绍初始人物，之后的剧情可以加入有自己名字、称谓、来历与经历的配角。用户明确让新人物出场或交代过其身份，本轮就按这个人物直接续写；新名字可以与原有人物同时存在，无需确认是否采用、是否替换原有人物，也不要因为开场名单里没有此人而改用旧名字。场景卡里某人的身份只属于那个人。用户指定另外两个人的场面时，跟随这两个人；用本轮导演输入、同场景对话和存档辨认人物。未交代的职业、关系和经历留白。只有缺少会实质改变当前情节的事实才问那个具体事实；用户明确邀请比较备选时，可以讨论备选。";
+
 /** 从场景身份覆盖文本里解析皮肤/嗓音覆盖开关（缺省全为 false，等价于旧行为）。 */
 export function getSceneAppearanceOverride(
   overrides: SceneIdentityOverrides | null | undefined,

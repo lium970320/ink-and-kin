@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
 import { formatBeijingTime } from "@/lib/beijing-time";
+import { SceneSpeechBubbles } from "@/components/SceneSpeechBubbles";
 import {
   MotionModal,
   SPRING_SILKY,
@@ -31,6 +32,8 @@ type SceneChatHistoryManagerProps = {
   personaId: number;
   sceneName: string;
   personaName: string;
+  personaAvatarUrl?: string | null;
+  sceneUserName?: string;
   onClose: () => void;
   onHistoryChanged?: () => void;
 };
@@ -55,6 +58,8 @@ export default function SceneChatHistoryManager({
   personaId,
   sceneName,
   personaName,
+  personaAvatarUrl,
+  sceneUserName = "你",
   onClose,
   onHistoryChanged,
 }: SceneChatHistoryManagerProps) {
@@ -426,6 +431,7 @@ export default function SceneChatHistoryManager({
                   ? CONTEXT_LABEL.excluded
                   : CONTEXT_LABEL.auto;
               const isImage = row.messageType === "image" && row.role === "assistant";
+              const isSceneText = !row.messageType || row.messageType === "text";
               const isLong = !isImage && row.content.length > 120;
               const expanded = expandedIds.has(row.id);
               return (
@@ -450,14 +456,14 @@ export default function SceneChatHistoryManager({
                   </button>
 
                   <div
-                    className={`min-w-0 max-w-[84%] sm:max-w-[76%] text-left rounded-2xl border bg-card px-3.5 sm:px-4 py-3 shadow-2xs transition-colors ${
-                      isUser
+                    className={`min-w-0 ${isSceneText ? "flex-1" : "max-w-[84%] sm:max-w-[76%]"} text-left rounded-2xl border bg-card px-3.5 sm:px-4 py-3 shadow-2xs transition-colors ${
+                      isUser && !isSceneText
                         ? "border-primary/30 ring-1 ring-primary/10 rounded-tr-sm"
                         : "border-border/75 rounded-tl-sm"
                     }`}
                   >
                     <div className="flex items-center gap-1.5 sm:gap-2 mb-1.5 flex-wrap">
-                      <span
+                      {!isSceneText && <span
                         className={`text-xs font-bold px-2 py-0.5 rounded-full ${
                           isUser
                             ? "bg-primary/10 text-primary"
@@ -465,7 +471,7 @@ export default function SceneChatHistoryManager({
                         }`}
                       >
                         {isUser ? "我" : personaName}
-                      </span>
+                      </span>}
                       <span className="text-[10px] text-muted-foreground font-mono tabular-nums">#{row.id}</span>
                       <span className="text-[10px] text-muted-foreground font-mono tabular-nums">
                         {formatBeijingTime(row.createdAt)}
@@ -491,17 +497,27 @@ export default function SceneChatHistoryManager({
                       )}
                     </div>
 
-                    <div className={`${isLong && !expanded ? "max-h-20 overflow-hidden relative" : ""}`}>
-                      <p className={`text-sm text-foreground/95 whitespace-pre-wrap break-words leading-relaxed ${isLong && !expanded ? "line-clamp-3" : ""}`}>
-                        {isImage ? (
-                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                            <ImageIcon className="w-4 h-4" />
-                            [图片]
-                          </span>
-                        ) : (
-                          row.content
-                        )}
-                      </p>
+                    <div className={isLong && !expanded ? (isSceneText ? "relative max-h-32 overflow-hidden" : "max-h-20 overflow-hidden relative") : ""}>
+                      {isSceneText ? (
+                        <SceneSpeechBubbles
+                          content={row.content}
+                          sourceRole={isUser ? "user" : "assistant"}
+                          personaName={personaName}
+                          personaAvatarUrl={personaAvatarUrl}
+                          userName={sceneUserName}
+                        />
+                      ) : (
+                        <p className={`text-sm text-foreground/95 whitespace-pre-wrap break-words leading-relaxed ${isLong && !expanded ? "line-clamp-3" : ""}`}>
+                          {isImage ? (
+                            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                              <ImageIcon className="w-4 h-4" />
+                              [图片]
+                            </span>
+                          ) : (
+                            row.content
+                          )}
+                        </p>
+                      )}
                       {isLong && !expanded && (
                         <div className="absolute bottom-0 left-0 right-0 h-8 bg-gradient-to-t from-card via-card/85 to-transparent pointer-events-none" />
                       )}

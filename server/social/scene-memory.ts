@@ -34,16 +34,85 @@ export type SceneMemoryPinnedFact = {
   fact: string;
   source: "user" | "llm";
   createdAt?: string | null;
+  sourceMaxMessageId?: number | null;
 };
 
 export type SceneMemoryCache = {
   version: 1;
   summary: string | null;
+  summarySourceMaxMessageId?: number | null;
   openThreads: SceneMemoryOpenThread[];
   pinnedFacts: SceneMemoryPinnedFact[];
   recentMessageIds: number[];
   updatedAt: string;
 };
+
+const REFUSAL_PATTERNS = [
+  /^(?:对不起|抱歉|我很抱歉|非常抱歉)[，,。！!]?\s*(?:我)?(?:无法|不能|不便)/,
+  /无法(?:协助|提供|生成|完成|总结|提炼|处理).{0,24}(?:内容|请求|对话|摘要|事实|文本)/,
+  /违反.{0,12}(?:政策|准则|规定|规范|安全)/,
+  /不符合.{0,12}(?:政策|安全|使用|内容)/,
+  /涉及.{0,12}(?:内容策略|使用限制|安全政策)/,
+  /作为(?:一个)?\s*(?:AI|人工智能|语言模型)/i,
+  /\bI(?:'m| am)\s+(?:sorry|unable)\b/i,
+  /\bI\s+(?:cannot|can't|won't|will not)\s+(?:assist|help|fulfill|generate|summarize|process|comply|provide)\b/i,
+  /\b(?:sorry|apologize),?\s*(?:but\s+)?I\s+(?:cannot|can't)\b/i,
+  /\bagainst\s+(?:my|our)\s+(?:policy|guidelines|safety)\b/i,
+];
+
+const CLARIFICATION_PATTERNS = [
+  /(?:在继续|在续写|在开始)前.{0,20}(?:确认|核对|说明)/,
+  /(?:请|先|需要|麻烦).{0,10}(?:确认|核对|澄清|说明一下).{0,24}(?:人物|角色|名字|设定|名单|是否采用|是否替换)/,
+  /(?:人物卡|场景卡|开场名单).{0,16}(?:没有|不含|只有).{0,20}(?:请确认|是否|还是)/,
+];
+
+const ENGLISH_META_ANALYSIS = /^(?:The user|Let(?:'s| me)|Here is|Okay,|First,|To summarize|Looking at|Analyzing|Based on the (?:conversation|dialogue|transcript))/i;
+
+/** 剥离中转站/模型混入正文里的 <thinking>/<think>/<reasoning>/<analysis> 块（含被截断的未闭合块）。 */
+export function stripSceneMemoryReasoning(raw: string): string {
+  if (!raw) return "";
+  let text = raw.replace(/<(thinking|think|reasoning|analysis)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  text = text.replace(/<(thinking|think|reasoning|analysis)\b[^>]*>[\s\S]*$/gi, "");
+  return text.trim();
+}
+
+export function isSceneMemoryRefusal(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return REFUSAL_PATTERNS.some(pattern => pattern.test(trimmed));
+}
+
+export function isSceneMemoryClarification(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return CLARIFICATION_PATTERNS.some(pattern => pattern.test(trimmed));
+}
+
+export function isChineseSceneMemorySummary(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || ENGLISH_META_ANALYSIS.test(trimmed)) return false;
+  const hanCount = (trimmed.match(/[\u4E00-\u9FFF\u3400-\u4DBF]/g) ?? []).length;
+  return hanCount >= 8;
+}
+
+export function normalizeSceneMemorySummary(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = stripSceneMemoryReasoning(raw);
+  if (!cleaned) return null;
+  if (isSceneMemoryRefusal(cleaned) || isSceneMemoryClarification(cleaned) || !isChineseSceneMemorySummary(cleaned)) {
+    return null;
+  }
+  return clipText(cleaned, SCENE_MEMORY_LIMITS.summaryMaxChars);
+}
+
+export function normalizeSceneMemoryModelFact(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = stripSceneMemoryReasoning(raw).replace(/^[-*•\s]+/, "").trim();
+  if (!cleaned) return null;
+  if (isSceneMemoryRefusal(cleaned) || isSceneMemoryClarification(cleaned)) return null;
+  if (ENGLISH_META_ANALYSIS.test(cleaned)) return null;
+  return clipText(cleaned, 320);
+}
 
 function clipText(value: string, max: number): string {
   const trimmed = value.trim();
@@ -97,7 +166,9 @@ export function normalizeSceneMemoryStoryState(value: unknown): SceneMemoryStory
 export function normalizeSceneMemoryCache(value: unknown): SceneMemoryCache | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const cache = value as Record<string, unknown>;
-  const summary = asString(cache.summary);
+  const summary = normalizeSceneMemorySummary(cache.summary);
+  const rawSummaryMax = cache.summarySourceMaxMessageId == null ? null : asSafeInteger(cache.summarySourceMaxMessageId);
+  const summarySourceMaxMessageId = summary && rawSummaryMax && rawSummaryMax > 0 ? rawSummaryMax : null;
   const openThreads = Array.isArray(cache.openThreads)
     ? cache.openThreads
       .map(item => normalizeSceneMemoryOpenThread(item))
@@ -118,7 +189,8 @@ export function normalizeSceneMemoryCache(value: unknown): SceneMemoryCache | nu
     : [];
   return {
     version: 1,
-    summary: summary ? clipText(summary, SCENE_MEMORY_LIMITS.summaryMaxChars) : null,
+    summary,
+    ...(summarySourceMaxMessageId !== null ? { summarySourceMaxMessageId } : {}),
     openThreads,
     pinnedFacts,
     recentMessageIds,
@@ -145,13 +217,16 @@ export function normalizeSceneMemoryOpenThread(value: unknown): SceneMemoryOpenT
 export function normalizeSceneMemoryPinnedFact(value: unknown): SceneMemoryPinnedFact | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const fact = value as Record<string, unknown>;
-  const text = asString(fact.fact);
+  const source = fact.source === "llm" ? "llm" : "user";
+  const text = source === "llm" ? normalizeSceneMemoryModelFact(fact.fact) : asString(fact.fact);
   if (!text) return null;
+  const rawMax = fact.sourceMaxMessageId == null ? null : asSafeInteger(fact.sourceMaxMessageId);
   return {
     id: (asString(fact.id) ?? `fact-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).slice(0, 80),
     fact: clipText(text, 320),
-    source: fact.source === "llm" ? "llm" : "user",
+    source,
     createdAt: asString(fact.createdAt),
+    ...(rawMax && rawMax > 0 ? { sourceMaxMessageId: rawMax } : {}),
   };
 }
 

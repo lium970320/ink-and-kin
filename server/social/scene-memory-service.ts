@@ -9,10 +9,15 @@ import { llmService } from "../llm";
 import * as db from "../db";
 import {
   buildInitialSceneMemoryCache,
+  isSceneMemoryRefusal,
+  normalizeSceneMemoryModelFact,
+  normalizeSceneMemorySummary,
   SCENE_MEMORY_LIMITS,
+  stripSceneMemoryReasoning,
   type SceneMemoryCache,
   type SceneMemoryPinnedFact,
 } from "./scene-memory";
+import { readSceneCastForMemory } from "./scene-cast-store";
 
 export const SCENE_MEMORY_SUMMARY_INTERVAL_TURNS = 6;
 
@@ -37,24 +42,7 @@ function readSceneMemorySnapshot(params: SceneRefreshParams) {
  * 判断大模型返回的内容是否为安全审核拒答文本
  */
 function isRefusalOutput(text: string): boolean {
-  if (!text) return true;
-  const trimmed = text.trim();
-  const refusalPatterns = [
-    /^对不起/i,
-    /^抱歉/i,
-    /^我很抱歉/i,
-    /无法协助生成/i,
-    /无法提供包含/i,
-    /违反.*(政策|准则|规定|规范)/i,
-    /不符合.*(政策|安全|使用)/i,
-    /涉及.*(?:内容策略|使用限制)/i,
-    /作为.*AI/i,
-    /作为一个人工智能/i,
-    /I cannot/i,
-    /I am unable to/i,
-    /I apologize/i,
-  ];
-  return refusalPatterns.some(pattern => pattern.test(trimmed));
+  return isSceneMemoryRefusal(stripSceneMemoryReasoning(text));
 }
 
 /**
@@ -67,27 +55,34 @@ export async function refreshSceneMemorySummary(
     const snapshot = captured === undefined ? await readSceneMemorySnapshot(params) : captured;
     if (!snapshot) return null;
     const { history: sceneMessages, scene, stateId, revision } = snapshot;
+    const sourceMaxMessageId = sceneMessages.at(-1)?.id ?? null;
+    const castArchive = await readSceneCastForMemory({
+      userId: params.userId,
+      personaId: params.personaId,
+      sceneId: params.sceneId,
+      cutoffMessageId: sourceMaxMessageId ?? undefined,
+    });
 
-    // 1. 系统提示词：明确虚构剧本文学语境与安全出版规范
+    // 1. 系统提示词：明确虚构剧本文学语境与中性第三人称归档边界
     const systemPrompt = [
-      "【任务背景】你是一位专业的影视剧本与小说叙事顾问。你的任务是将以下虚构剧本场景中的角色互动提取为一小段含蓄、精炼、符合出版合规的「前情提要」，供人物下一次进入该剧本时快速接续情节。",
-      "【表达与安全要求】",
-      "1. 遵守内容策略，只概括必要的普通故事事实；",
-      "2. 只记录普通故事的客观事件、人物目标与已经明确的关系变化，不推断参与者的意愿；",
-      "3. 重点提炼：①核心剧情发展与转折、②两人关系与心理状态变化、③地点与环境状态、④关键约定与未完事件；",
-      "4. 篇幅 120–300 字；直接输出摘要正文，不要标题、序号、前缀或引号。",
+      "【任务背景】你是一位专业的影视剧本与小说叙事顾问。你的任务是将以下虚构剧本场景中的角色互动提取为一小段精炼、第三人称、符合出版规范的中文「前情提要」，供人物下一次进入该剧本时快速接续情节。",
+      "【表达与归档要求】",
+      "1. 遵守内容策略，只概括必要的普通故事事实，不续写、不新增未发生的对白或动机；",
+      "2. 严格区分每个出场人物的姓名与关系，不要混淆或合并不同人物；不要把场外澄清或确认设定当成剧情写入摘要；",
+      "3. 重点提炼：①核心剧情发展与转折、②人物关系与心理状态变化、③地点与环境状态、④关键约定与未完事件；",
+      "4. 仅输出 120–300 字中文摘要正文，不要英文元分析、思考标签、标题、序号、前缀或引号。",
     ].join("\n");
 
     const sanitizedMessages = sceneMessages.slice(-16).map(message => {
       const role = message.role === "assistant" ? "人物" : "用户";
       const rawContent = (message.content ?? "").trim().slice(0, 300);
-      const cleanContent = rawContent;
-      return `${role}：${cleanContent}`;
+      return `${role}：${rawContent}`;
     });
 
     const userPrompt = [
       scene.name.trim() ? `【场景名称】：${scene.name.trim()}` : "",
       scene.description?.trim() ? `【场景背景】：${scene.description.trim()}` : "",
+      castArchive.instruction ? `【本场已登记人物线索】：\n${castArchive.instruction}` : "",
       "",
       "【最近的剧本对话记录】：",
       ...sanitizedMessages,
@@ -102,8 +97,7 @@ export async function refreshSceneMemorySummary(
         purpose: "scene_memory_summary" as const,
         maxTokens: 420,
         temperature: 0.2,
-        // 书中人统一走 llmService + usageContext：带 userId 时 invoke 会自动转到
-        // invokeForUser，使用该用户配置的路由/备用模型，并走既有用量记录。
+        disableThinking: true,
         usageContext: {
           userId: params.userId,
           personaId: params.personaId,
@@ -113,17 +107,16 @@ export async function refreshSceneMemorySummary(
       },
     });
 
-    // 服务商拒绝时停止本次摘要，不改写词汇或重试绕过拒绝。
-    if (!raw || isRefusalOutput(raw)) return null;
-
-    const summary = (raw ?? "").trim().slice(0, SCENE_MEMORY_LIMITS.summaryMaxChars);
-    if (!summary || isRefusalOutput(summary)) return null;
+    // 服务商拒绝、英文元分析或场外澄清时保持原缓存不变。
+    const summary = normalizeSceneMemorySummary(raw);
+    if (!summary) return null;
 
     const updated = await db.mutateSceneMemoryState(
       params.personaId, params.userId, params.sceneId,
       current => ({ cache: {
         ...(current.cache ?? buildInitialSceneMemoryCache()),
         summary,
+        ...(sourceMaxMessageId ? { summarySourceMaxMessageId: sourceMaxMessageId } : {}),
         updatedAt: new Date().toISOString(),
       } }),
       { stateId, revision },
@@ -146,30 +139,37 @@ export async function extractSceneConfirmedFacts(
     const snapshot = captured === undefined ? await readSceneMemorySnapshot(params) : captured;
     if (!snapshot || snapshot.history.length < 3) return [];
     const { history: sceneMessages, scene, stateId, revision } = snapshot;
+    const sourceMaxMessageId = sceneMessages.at(-1)?.id ?? null;
+    const castArchive = await readSceneCastForMemory({
+      userId: params.userId,
+      personaId: params.personaId,
+      sceneId: params.sceneId,
+      cutoffMessageId: sourceMaxMessageId ?? undefined,
+    });
     const cache: SceneMemoryCache = snapshot.cache ?? buildInitialSceneMemoryCache();
     const existingFacts = cache.pinnedFacts ?? [];
 
     const factSystemPrompt = [
       "【任务背景】你是一位剧情事实归档员。请从以下虚构剧本对话中，提炼出 1 到 3 条「剧本内已确认的关键事实或经常发生的习惯默契」。",
       "【提炼判定规则】",
-      "1. 重要时刻/里程碑：如两人确立了新身份/关系、做出了重大约定与承诺、解开了重大秘密或心结；",
-      "2. 经常发生的事情/习惯偏好：如两人固定的相处模式、常去的专属地点、彼此心照不宣的偏好与默契；",
-      "3. 简练客观：每条15~45字，例如“角色找到遗失的地图”或“队伍约定次日出发”；",
+      "1. 重要时刻/里程碑：如角色确立了新身份/关系、做出了重大约定与承诺、解开了重大秘密或心结；",
+      "2. 经常发生的事情/习惯默契：如固定的相处模式、常去的地点、明确确认的人物关系与分工；",
+      "3. 简练客观：每条15~45字，例如“角色找到遗失的地图”或“队伍约定次日出发”；严禁把场外澄清或拒答提示写成事实；",
       "4. 语言简洁准确，遵守内容策略，不添加原文未确认的细节；",
       "5. 如果对话只是普通闲聊、没有产生值得长期记住的重要时刻或固定模式，请直接返回空数组 []；",
-      "6. 【输出格式】：必须严格输出标准 JSON 字符串数组，例如 [\"事实1\", \"事实2\"]，不要输出任何 Markdown 标记或多余文字。",
+      "6. 【输出格式】：必须严格输出标准 JSON 字符串数组，例如 [\"事实1\", \"事实2\"]，不要输出思考标签、Markdown 标记或多余文字。",
     ].join("\n");
 
     const sanitizedMessages = sceneMessages.slice(-16).map(message => {
       const role = message.role === "assistant" ? "人物" : "用户";
       const rawContent = (message.content ?? "").trim().slice(0, 260);
-      const cleanContent = rawContent;
-      return `${role}：${cleanContent}`;
+      return `${role}：${rawContent}`;
     });
 
     const userPrompt = [
       scene.name.trim() ? `【场景】：${scene.name.trim()}` : "",
       scene.description?.trim() ? `【设定】：${scene.description.trim()}` : "",
+      castArchive.instruction ? `【本场已登记人物线索】：\n${castArchive.instruction}` : "",
       existingFacts.length > 0
         ? `【已有事实（不要重复提炼类似内容）】：\n${existingFacts.map(f => `- ${f.fact}`).join("\n")}`
         : "",
@@ -187,6 +187,7 @@ export async function extractSceneConfirmedFacts(
         purpose: "scene_memory_summary" as const,
         maxTokens: 260,
         temperature: 0.2,
+        disableThinking: true,
         usageContext: {
           userId: params.userId,
           personaId: params.personaId,
@@ -196,23 +197,25 @@ export async function extractSceneConfirmedFacts(
       },
     });
 
-    if (!raw || isRefusalOutput(raw)) return existingFacts;
+    const strippedRaw = stripSceneMemoryReasoning(raw ?? "");
+    if (!strippedRaw || isRefusalOutput(strippedRaw)) return existingFacts;
 
-    // 解析 JSON 数组
+    // 解析 JSON 数组并逐条过滤拒答/场外澄清
     let newFactStrings: string[] = [];
     try {
-      const cleanRaw = raw.trim().replace(/^```json\s*|```$/g, "").trim();
+      const cleanRaw = strippedRaw.replace(/^```json\s*|```$/g, "").trim();
       const parsed = JSON.parse(cleanRaw);
       if (Array.isArray(parsed)) {
         newFactStrings = parsed
-          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-          .map(s => s.trim().slice(0, 120));
+          .map(item => normalizeSceneMemoryModelFact(item))
+          .filter((item): item is string => Boolean(item))
+          .map(s => s.slice(0, 120));
       }
     } catch {
-      // 容错匹配多行
-      const lines = raw.split("\n")
+      const lines = strippedRaw.split("\n")
         .map(l => l.replace(/^[-*•\d.、"'\s]+/, "").replace(/["',]+$/, "").trim())
-        .filter(l => l.length >= 6 && l.length <= 120 && !l.startsWith("[") && !l.startsWith("]"));
+        .map(l => normalizeSceneMemoryModelFact(l))
+        .filter((l): l is string => l !== null && l.length >= 6 && l.length <= 120 && !l.startsWith("[") && !l.startsWith("]"));
       if (lines.length > 0) {
         newFactStrings = lines.slice(0, 3);
       }
@@ -233,6 +236,7 @@ export async function extractSceneConfirmedFacts(
           fact: factStr,
           source: "llm",
           createdAt: new Date().toISOString(),
+          ...(sourceMaxMessageId ? { sourceMaxMessageId } : {}),
         });
       }
     }

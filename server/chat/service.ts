@@ -33,7 +33,14 @@ import {
   formatScenePromptOverlay,
   getSceneIdentityOverrides,
   isSceneStoryStartMarker,
+  SCENE_CAST_CONTINUITY,
 } from "../social/scene-story";
+import { SCENE_PARAGRAPH_FORMAT } from "../../shared/scene-mode";
+import { mergeFragmentedSceneNarration } from "../../shared/scene-narration";
+import { getSceneUserName } from "../../shared/scene-speech";
+import { buildSceneSpeechOutputContract } from "../social/scene-speech-instruction";
+import { prepareSceneCast, recordSceneCastReply } from "../social/scene-cast-store";
+import { recallSceneHistory } from "../social/scene-history-recall";
 import { refreshSceneMemoryAndFacts, SCENE_MEMORY_SUMMARY_INTERVAL_TURNS } from "../social/scene-memory-service";
 import { ENV } from "../_core/env";
 import { eligibleRealityMemories } from "../memory-review";
@@ -269,11 +276,38 @@ async function prepareChatPrompt(params: ComposeMessagesParams) {
     })
     : "";
 
-  // 场景模式的三段注入（顺序与自用版 persona-text-chat 一致）：
-  // 故事线 → 场景记忆缓存 → 场景身份覆盖。
+  const sceneUserName = getSceneUserName(params.persona.personaData);
+  const sceneBaseNames = [params.persona.name, sceneUserName].filter(Boolean);
+  const sceneHistoryRecall = activeSceneId !== null && scene && currentMessageId !== undefined
+    ? await recallSceneHistory({
+      userId: params.userId,
+      personaId: params.persona.id,
+      sceneId: activeSceneId,
+      currentId: currentMessageId,
+      personaName: params.persona.name,
+      input: params.userMessage,
+      history: priorHistory,
+    })
+    : { text: "", messageIds: [] as number[] };
+  const sceneCast = activeSceneId !== null && scene && currentMessageId !== undefined
+    ? await prepareSceneCast({
+      userId: params.userId,
+      personaId: params.persona.id,
+      sceneId: activeSceneId,
+      currentId: currentMessageId,
+      input: params.userMessage,
+      baseNames: sceneBaseNames,
+      priorityIds: sceneHistoryRecall.messageIds,
+    })
+    : { instruction: "", names: [] as string[], cue: false, indexed: false, fallback: "" };
+
+  // 场景模式注入：故事线 → 场景人物连贯性/档案 → 场景记忆缓存 → 场景身份覆盖 → 自然段排版。
   const scenePromptSections = activeSceneId !== null && scene
     ? [
       buildSceneStorySystemInstruction({ turn: sceneTurn }),
+      SCENE_CAST_CONTINUITY,
+      SCENE_PARAGRAPH_FORMAT,
+      sceneCast.instruction,
       buildSceneMemoryInstruction({ turn: sceneTurn, cache: sceneMemory?.cache ?? null }),
       buildSceneIdentityOverrideInstruction(getSceneIdentityOverrides(scene)),
     ].filter(Boolean)
@@ -287,18 +321,26 @@ async function prepareChatPrompt(params: ComposeMessagesParams) {
     realismLevel: params.extraConfig?.realismLevel,
     locale: params.locale,
     now,
+    immersiveMode: activeSceneId !== null,
+    sceneSpeakerLabels: activeSceneId !== null,
   });
 
-  // 当前轮导演指令：把用户这条消息作为当前场景的最高优先推进指令。
+  // 当前轮导演指令与同轮说话人格式约束：只追加在用户消息末尾，不触发额外模型调用。
   const sceneDirectionInstruction = activeSceneId !== null && params.userMessageId !== undefined
-    ? buildSceneStoryUserDirectionInstruction({ text: params.userMessage, turn: sceneTurn })
+    ? [
+      buildSceneStoryUserDirectionInstruction({ text: params.userMessage, turn: sceneTurn }),
+      buildSceneSpeechOutputContract(params.persona.name, sceneUserName, sceneCast.names),
+    ].join("\n\n")
     : "";
 
   const recent = history.slice(-(contextLimit - 1)).map((m) => {
     const current = m.id === params.userMessageId;
     const privateMobileImage = m.channel === "mobile" && m.mediaUrl?.startsWith("/uploads/");
     const mediaUrl = current && params.inlineImage ? params.inlineImage : privateMobileImage ? null : m.mediaUrl;
-    const content = current && params.quote ? params.quote + m.content : m.content;
+    const rawContent = activeSceneId !== null && !current && m.role === "assistant"
+      ? mergeFragmentedSceneNarration(m.content)
+      : m.content;
+    const content = current && params.quote ? params.quote + rawContent : rawContent;
     const message = toLLMMessage({ ...m, content, mediaUrl });
     if (sceneDirectionInstruction && m.id === params.userMessageId && typeof message.content === "string") {
       return { ...message, content: message.content + "\n\n" + sceneDirectionInstruction };
@@ -334,6 +376,7 @@ async function prepareChatPrompt(params: ComposeMessagesParams) {
   params.signal?.throwIfAborted();
   const calendarHint = worldContextEnabled ? buildAmbientCalendarHint(calendar) : "";
   const evidence: LLMMessage[] = [];
+  if (sceneHistoryRecall.text) evidence.push({ role: "user", content: sceneHistoryRecall.text });
   if (sourceContext) evidence.push({ role: "user", content: sourceContext.evidence });
   if (temporalEvidence) evidence.push({ role: "user", content: temporalEvidence });
   if (calendarHint) evidence.push({ role: "user", content: JSON.stringify({ type: "calendar_reference", text: calendarHint }) });
@@ -362,6 +405,8 @@ async function prepareChatPrompt(params: ComposeMessagesParams) {
   });
   return {
     messages,
+    sceneCastNames: sceneCast.names,
+    sceneBaseNames,
     toolContext: toolsActive ? {
       ...calendar,
       ...readCompanionCities(params.persona.personaData),
@@ -506,7 +551,7 @@ export async function* runConversation(
   // answers normally and checks in afterwards.
   const gentleCheckIn = crisis.weakSignal ? buildGentleCheckIn(persona.name, locale) : null;
 
-  const { messages: llmMessages, toolContext } = await prepareChatPrompt({
+  const { messages: llmMessages, toolContext, sceneBaseNames, sceneCastNames } = await prepareChatPrompt({
     persona,
     userId,
     userMessage: message,
@@ -646,6 +691,17 @@ export async function* runConversation(
     }, { sceneId: activeSceneId, exclusive: activeSceneId !== null },
   );
   options.onAssistantMessageSaved?.(messageId);
+  if (activeSceneId !== null && typeof messageId === "number") {
+    void recordSceneCastReply({
+      userId,
+      personaId: persona.id,
+      sceneId: activeSceneId,
+      messageId,
+      content: finalText,
+      baseNames: sceneBaseNames,
+      knownNames: sceneCastNames,
+    });
+  }
 
   if (activeScene && turn > 0 && turn % SCENE_MEMORY_SUMMARY_INTERVAL_TURNS === 0) {
     void refreshSceneMemoryAndFacts({

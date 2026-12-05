@@ -281,16 +281,12 @@ function stripOverusedSleepClosureTail(text: string): string {
  */
 function stripReplyForDelivery(raw: string, immersiveMode: boolean): string {
   if (immersiveMode) {
-    // 情景沉浸模式：放行【】旁白与动作描写，只做最小清洗（发言人前缀、装饰引号、套话收尾）
-    return stripReplyDecorativeQuotes(
-      stripOverusedSleepClosureTail(
-        stripForcedDirectnessTail(
-          stripOverusedLeadingCatchphrase(
-            stripLeadingSpeakerLabel(stripReplyDecorativeQuotes(raw)).trim(),
-          ),
-        ),
-      ),
-    ).trim();
+    // 署名、引语和换行共同决定每段对白的归属。逐段清理避免尾句清洗把多位说话人粘成一行。
+    const lines = raw.trim().split("\n");
+    lines[0] = stripOverusedLeadingCatchphrase(lines[0]);
+    const last = lines.length - 1;
+    lines[last] = stripOverusedSleepClosureTail(stripForcedDirectnessTail(lines[last]));
+    return lines.join("\n").trim();
   }
 
   const unquoted = stripReplyDecorativeQuotes(raw);

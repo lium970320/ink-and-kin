@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { formatBeijingTime } from "@/lib/beijing-time";
+import { getSceneUserName } from "@shared/scene-speech";
 import SceneChatHistoryManager from "@/components/SceneChatHistoryManager";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -2201,6 +2202,8 @@ export default function ScenesPage() {
           personaId={personaId}
           sceneName={(historyScene || currentDetailScene).name || "场景"}
           personaName={personaName}
+          personaAvatarUrl={(persona as { avatarUrl?: string | null } | undefined)?.avatarUrl}
+          sceneUserName={getSceneUserName(persona?.personaData)}
           onClose={() => {
             setShowSceneChatManager(false);
             setHistoryScene(null);
