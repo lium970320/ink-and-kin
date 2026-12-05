@@ -20,6 +20,16 @@ import ChatHistoryManager from "@/components/ChatHistoryManager";
 import SceneChatHistoryManager from "@/components/SceneChatHistoryManager";
 import SceneContextPanel from "@/components/SceneContextPanel";
 import MemoryReviewCandidates from "@/components/MemoryReviewCandidates";
+import { SceneSpeechBubbles } from "@/components/SceneSpeechBubbles";
+import { ChatMessageActions, ChatMessageDeletionDialog } from "@/components/ChatMessageActions";
+import {
+  confirmedChatMessageRemovals,
+  isSavedChatMessageId,
+  mergeChatHistory,
+  updateChatScroll,
+  type ChatScrollState,
+} from "@/components/chat-message-state";
+import { getSceneUserName } from "@shared/scene-speech";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertDialog,
@@ -45,6 +55,8 @@ interface Message {
   id: number | string;
   role: "user" | "assistant";
   content: string;
+  isScene?: boolean;
+  sceneId?: number | null;
   messageType?: "text" | "voice" | "image";
   mediaUrl?: string | null;
   mediaDuration?: number | null;
@@ -53,6 +65,7 @@ interface Message {
   createdAt?: Date;
   isStreaming?: boolean;
   animateIn?: boolean;
+  awaitingHistory?: boolean;
 }
 
 const STATES: Record<string, { label: string; emoji: string; desc: string }> = {
@@ -728,18 +741,68 @@ function MessageBubble({
   msg,
   personaName,
   personaAvatarUrl,
+  sceneUserName = "你",
   showState = true,
   ttsEnabled = true,
+  selected = false,
+  actions,
 }: {
   msg: Message;
   personaName: string;
   personaAvatarUrl?: string | null;
+  sceneUserName?: string;
   showState?: boolean;
   ttsEnabled?: boolean;
+  selected?: boolean;
+  actions?: React.ReactNode;
 }) {
   const isUser = msg.role === "user";
   const state = msg.emotionalState ? STATES[msg.emotionalState] : null;
   const [imgExpanded, setImgExpanded] = useState(false);
+
+  const stateBadge = !isUser && state && showState ? (
+    <span className={`text-[11px] px-2.5 py-0.5 rounded-full border border-border/50 state-bg-${msg.emotionalState} state-${msg.emotionalState} font-medium shadow-2xs flex items-center gap-1 mb-0.5`}>
+      <span>{state.emoji}</span>
+      <span>{state.label}</span>
+    </span>
+  ) : null;
+
+  const metadata = (msg.createdAt || actions) && !msg.isStreaming ? (
+    <div className={`text-[10.5px] text-muted-foreground/65 px-1.5 flex items-center gap-2 mt-0.5 ${isUser ? "justify-end" : "justify-start"}`}>
+      {msg.createdAt && <span className="font-mono tabular-nums tracking-tight">{formatBeijingTime(msg.createdAt)}</span>}
+      {msg.channel === "wechat" && (
+        <span className="text-[9.5px] px-1.5 py-0.2 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 rounded-md font-semibold">微信</span>
+      )}
+      {msg.channel === "qq" && (
+        <span className="text-[9.5px] px-1.5 py-0.2 bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/20 rounded-md font-semibold">QQ</span>
+      )}
+      {msg.channel === "mobile" && (
+        <span title="手机直连消息" className="text-[9.5px] px-1.5 py-0.2 bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20 rounded-md font-semibold">手机</span>
+      )}
+      {!isUser && msg.messageType === "text" && <TTSButton text={msg.content} enabled={ttsEnabled} />}
+      {actions}
+    </div>
+  ) : null;
+
+  if (msg.isScene && (!msg.messageType || msg.messageType === "text")) {
+    return (
+      <div
+        id={`msg-${msg.id}`}
+        className={`${msg.animateIn ? "bubble-enter " : ""}mb-5 space-y-1 sm:mb-6 group/msg scroll-mt-24${selected ? " rounded-2xl bg-primary/5 ring-1 ring-primary/35 p-1.5" : ""}`}
+      >
+        {stateBadge && <div className="flex justify-center">{stateBadge}</div>}
+        <SceneSpeechBubbles
+          content={msg.content}
+          sourceRole={msg.role}
+          personaName={personaName}
+          personaAvatarUrl={getAvatarUrl(personaName, personaAvatarUrl)}
+          userName={sceneUserName}
+          streaming={msg.isStreaming}
+        />
+        {metadata}
+      </div>
+    );
+  }
 
   const renderContent = () => {
     if (msg.messageType === "image" && msg.mediaUrl) {
@@ -823,7 +886,7 @@ function MessageBubble({
   return (
     <div
       id={`msg-${msg.id}`}
-      className={`${msg.animateIn ? "bubble-enter " : ""}flex gap-2.5 sm:gap-3.5 ${isUser ? "flex-row-reverse" : "flex-row"} mb-5 sm:mb-6 group/msg scroll-mt-24`}
+      className={`${msg.animateIn ? "bubble-enter " : ""}flex gap-2.5 sm:gap-3.5 ${isUser ? "flex-row-reverse" : "flex-row"} mb-5 sm:mb-6 group/msg scroll-mt-24${selected ? " rounded-2xl bg-primary/5 ring-1 ring-primary/35 p-1.5" : ""}`}
     >
       {!isUser && (
         <img
@@ -834,30 +897,11 @@ function MessageBubble({
         />
       )}
       <div className={`max-w-[86%] sm:max-w-[78%] flex flex-col gap-1 ${isUser ? "items-end" : "items-start"}`}>
-        {!isUser && state && showState && (
-          <span className={`text-[11px] px-2.5 py-0.5 rounded-full border border-border/50 state-bg-${msg.emotionalState} state-${msg.emotionalState} font-medium shadow-2xs flex items-center gap-1 mb-0.5`}>
-            <span>{state.emoji}</span>
-            <span>{state.label}</span>
-          </span>
-        )}
+        {stateBadge}
         <div className={`px-4.5 py-3 sm:px-5 sm:py-3.5 text-[14px] sm:text-[14.5px] ${isUser ? "bubble-user" : "bubble-ai"}`}>
           {renderContent()}
         </div>
-        {msg.createdAt && !msg.isStreaming && (
-          <div className={`text-[10.5px] text-muted-foreground/65 px-1.5 flex items-center gap-2 mt-0.5 ${isUser ? "justify-end" : "justify-start"}`}>
-            <span className="font-mono tabular-nums tracking-tight">{formatBeijingTime(msg.createdAt)}</span>
-            {msg.channel === "wechat" && (
-              <span className="text-[9.5px] px-1.5 py-0.2 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 rounded-md font-semibold">微信</span>
-            )}
-            {msg.channel === "qq" && (
-              <span className="text-[9.5px] px-1.5 py-0.2 bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/20 rounded-md font-semibold">QQ</span>
-            )}
-            {msg.channel === "mobile" && (
-              <span title="手机直连消息" className="text-[9.5px] px-1.5 py-0.2 bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20 rounded-md font-semibold">手机</span>
-            )}
-            {!isUser && msg.messageType === "text" && <TTSButton text={msg.content} enabled={ttsEnabled} />}
-          </div>
-        )}
+        {metadata}
       </div>
     </div>
   );
@@ -965,12 +1009,18 @@ function PersonaChat({ personaId }: { personaId: number }) {
   });
   const [showMobileWorkbench, setShowMobileWorkbench] = useState(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [messageSelection, setMessageSelection] = useState<{ scope: string; ids: number[] } | null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState<{ scope: string; ids: number[] } | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const [isDeletingMessages, setIsDeletingMessages] = useState(false);
+  const [deletedMessageIds] = useState(() => new Set<number>());
+  const pendingDeleteRef = useRef(false);
+  const scrollStateRef = useRef<ChatScrollState>({ tail: null, latestSavedId: 0 });
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const attachContainerRef = useRef<HTMLDivElement>(null);
-  const initialHistoryScrolledRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -996,6 +1046,28 @@ function PersonaChat({ personaId }: { personaId: number }) {
     { id: personaId },
     { enabled: isAuthenticated && personaId > 0 }
   );
+  const sceneUserName = getSceneUserName(persona?.personaData);
+  const conversationScope = String(persona?.activeSceneId ?? "daily");
+  const selectableMessageIds = useMemo(
+    () => new Set(messages.flatMap(message => isSavedChatMessageId(message.id) ? [message.id] : [])),
+    [messages],
+  );
+  const selectingMessages = messageSelection?.scope === conversationScope;
+  const selectedMessageIds = selectingMessages
+    ? messageSelection.ids.filter(id => selectableMessageIds.has(id))
+    : [];
+  const confirmingDeletion = deleteConfirmation?.scope === conversationScope;
+  const confirmationMessageIds = confirmingDeletion
+    ? deleteConfirmation.ids.filter(id => selectableMessageIds.has(id))
+    : [];
+  const includesConfirmedSceneReply = messages.some(message => message.role === "assistant" && message.isScene
+    && isSavedChatMessageId(message.id) && confirmationMessageIds.includes(message.id));
+
+  useEffect(() => {
+    setMessageSelection(null);
+    setDeleteConfirmation(null);
+    setDeleteError("");
+  }, [conversationScope]);
 
   const { data: intimacy } = trpc.persona.getIntimacy.useQuery(
     { id: personaId },
@@ -1004,9 +1076,114 @@ function PersonaChat({ personaId }: { personaId: number }) {
 
   const { data: history, refetch: refetchHistory } = trpc.chat.getHistory.useQuery(
     { personaId },
-    { enabled: isAuthenticated && personaId > 0 }
+    {
+      enabled: isAuthenticated && personaId > 0 && !isSending,
+      refetchInterval: isSending ? false : 5_000,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: !isSending,
+      refetchOnReconnect: !isSending,
+    }
   );
   const utils = trpc.useUtils();
+  const chatDeleteMessagesMutation = trpc.chat.deleteMessages.useMutation();
+  const sceneDeleteMessagesMutation = trpc.scene.deleteMessages.useMutation();
+
+  const selectMessage = (messageId?: number) => {
+    setMessageSelection(current => {
+      const ids = current?.scope === conversationScope ? current.ids : [];
+      return {
+        scope: conversationScope,
+        ids: messageId === undefined ? ids
+          : ids.includes(messageId) ? ids.filter(id => id !== messageId) : [...ids, messageId],
+      };
+    });
+  };
+
+  const requestMessageDeletion = (ids: number[]) => {
+    if (!ids.length || pendingDeleteRef.current) return;
+    setDeleteError("");
+    setDeleteConfirmation({ scope: conversationScope, ids });
+  };
+
+  const handleDeleteMessages = async () => {
+    if (!confirmationMessageIds.length || pendingDeleteRef.current) return;
+    const confirmation = deleteConfirmation;
+    pendingDeleteRef.current = true;
+    setIsDeletingMessages(true);
+    setDeleteError("");
+    try {
+      const msgById = new Map<number, Message>();
+      for (const m of messages) {
+        if (isSavedChatMessageId(m.id)) msgById.set(m.id, m);
+      }
+      const dailyIds: number[] = [];
+      const sceneBuckets = new Map<number, number[]>();
+      for (const id of confirmationMessageIds) {
+        const msg = msgById.get(id);
+        if (msg?.sceneId != null) {
+          const list = sceneBuckets.get(msg.sceneId) ?? [];
+          list.push(id);
+          sceneBuckets.set(msg.sceneId, list);
+        } else {
+          dailyIds.push(id);
+        }
+      }
+      const deleted = new Set<number>();
+      const removed = new Set<number>();
+      const absorb = (receipt: object, reqIds: number[]) => {
+        const res = confirmedChatMessageRemovals(receipt, reqIds);
+        res.deleted.forEach(id => deleted.add(id));
+        res.removed.forEach(id => removed.add(id));
+      };
+      if (dailyIds.length) {
+        const receipt = await chatDeleteMessagesMutation.mutateAsync({
+          personaId,
+          messageIds: dailyIds,
+          resetRuntimeCaches: true,
+          deleteLinkedMemories: false,
+        });
+        absorb(receipt, dailyIds);
+      }
+      for (const [targetSceneId, ids] of Array.from(sceneBuckets.entries())) {
+        const receipt = await sceneDeleteMessagesMutation.mutateAsync({
+          sceneId: targetSceneId,
+          personaId,
+          messageIds: ids,
+          resetRuntimeCaches: true,
+          deleteLinkedMemories: false,
+        });
+        absorb(receipt, ids);
+      }
+      removed.forEach(id => deletedMessageIds.add(id));
+      const wasRemoved = (id: number | string) => isSavedChatMessageId(id) && removed.has(id);
+      if (removed.size) {
+        setMessages(current => current.filter(message => !wasRemoved(message.id)));
+        setMessageSelection(current => {
+          if (!current || current.scope !== confirmation?.scope) return current;
+          const ids = current.ids.filter(id => !removed.has(id));
+          return ids.length ? { ...current, ids } : null;
+        });
+        if (deleted.size) toast.success("已删除 " + deleted.size + " 条消息");
+        else toast.info("所选消息已不在聊天记录中");
+      }
+      setDeleteConfirmation(current => current === confirmation ? null : current);
+      await utils.chat.getHistory.cancel({ personaId }).catch(() => undefined);
+      utils.chat.getHistory.setData({ personaId }, current => current?.filter(message => !wasRemoved(message.id)));
+      void Promise.allSettled([
+        utils.chat.getHistory.invalidate({ personaId }),
+        utils.chat.getContextState.invalidate({ personaId }),
+        utils.chat.search.invalidate(),
+        utils.scene.getChatHistory.invalidate(),
+        utils.scene.detail.invalidate(),
+      ]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "请重试。";
+      setDeleteError("删除失败：" + message);
+    } finally {
+      pendingDeleteRef.current = false;
+      setIsDeletingMessages(false);
+    }
+  };
   const [sceneImageNotices, setSceneImageNotices] = useState<Record<string, SceneImageNotice>>({});
   const sceneImageRequests = useRef(new Map<string, SceneImageRequest>());
   const resumeSceneImagePoll = useRef<(request: SceneImageRequest, delay?: number) => void>(() => {});
@@ -1247,15 +1424,17 @@ function PersonaChat({ personaId }: { personaId: number }) {
   useEffect(() => {
     if (textSending.current) return;
     if (history) {
-      const stored = history.map((m: any) => ({
+      const stored: Message[] = history.map((m: any) => ({
         id: m.id, role: m.role as "user" | "assistant",
-        content: m.content, messageType: m.messageType, mediaUrl: m.mediaUrl, mediaDuration: m.mediaDuration,
+        content: m.content, isScene: m.mode === "scene" || m.sceneId != null, sceneId: m.sceneId ?? null,
+        messageType: m.messageType, mediaUrl: m.mediaUrl, mediaDuration: m.mediaDuration,
         emotionalState: m.emotionalState, channel: m.channel, createdAt: m.createdAt, animateIn: false,
       }));
       const upload = voiceUploadRef.current;
-      setMessages(upload ? [...stored, upload.userBubble, upload.replyBubble] : stored);
+      const merged = mergeChatHistory(stored, [], deletedMessageIds);
+      setMessages(upload ? [...merged, upload.userBubble, upload.replyBubble] : merged);
     }
-  }, [history]);
+  }, [history, deletedMessageIds]);
 
   const toggleWorkbenchExpand = useCallback(() => {
     setIsWorkbenchExpanded(prev => {
@@ -1353,12 +1532,10 @@ function PersonaChat({ personaId }: { personaId: number }) {
   }, [persona?.emotionalState]);
 
   useEffect(() => {
-    if (messages.length === 0) return;
-    if (!initialHistoryScrolledRef.current) {
-      initialHistoryScrolledRef.current = true;
-      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
-    } else {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const next = updateChatScroll(messages, scrollStateRef.current);
+    scrollStateRef.current = next.state;
+    if (next.behavior) {
+      messagesEndRef.current?.scrollIntoView({ behavior: next.behavior });
     }
   }, [messages]);
 
@@ -1382,11 +1559,19 @@ function PersonaChat({ personaId }: { personaId: number }) {
     setInput("");
     setIsSending(true);
 
-    const userMsg: Message = { id: `temp-${Date.now()}`, role: "user", content: text, createdAt: new Date(), animateIn: true };
+    const userMsg: Message = {
+      id: `temp-${Date.now()}`, role: "user", content: text,
+      isScene: activeSceneId != null, sceneId: activeSceneId,
+      createdAt: new Date(), animateIn: true, awaitingHistory: true,
+    };
     setMessages(prev => [...prev, userMsg]);
 
     const streamId = `stream-${Date.now()}`;
-    setMessages(prev => [...prev, { id: streamId, role: "assistant", content: "", isStreaming: true, emotionalState: currentState, animateIn: true }]);
+    setMessages(prev => [...prev, {
+      id: streamId, role: "assistant", content: "",
+      isScene: activeSceneId != null, sceneId: activeSceneId,
+      isStreaming: true, emotionalState: currentState, animateIn: true, awaitingHistory: true,
+    }]);
 
     try {
       const result = await sendMutation.mutateAsync({
@@ -1403,7 +1588,11 @@ function PersonaChat({ personaId }: { personaId: number }) {
         return;
       }
       setMessages(prev => prev.map(m => m.id === streamId
-        ? { id: `ai-${Date.now()}`, role: "assistant", content: result.reply, emotionalState: result.emotionalState, createdAt: new Date(), animateIn: true, isStreaming: false }
+        ? {
+          id: `ai-${Date.now()}`, role: "assistant", content: result.reply,
+          isScene: activeSceneId != null, sceneId: activeSceneId,
+          emotionalState: result.emotionalState, createdAt: new Date(), animateIn: true, isStreaming: false, awaitingHistory: true,
+        }
         : m
       ));
       setCurrentState(result.emotionalState);
@@ -1471,7 +1660,7 @@ function PersonaChat({ personaId }: { personaId: number }) {
         ));
         setCurrentState(result.emotionalState);
       } catch { setMessages(prev => prev.filter(m => m.id !== streamId)); }
-      finally { setIsSending(false); }
+      finally { setIsSending(false); syncSceneHistory(); }
     };
     reader.readAsDataURL(file);
     e.target.value = "";
@@ -1997,6 +2186,14 @@ function PersonaChat({ personaId }: { personaId: number }) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => { selectMessage(); setShowMenu(false); }}
+                  disabled={!selectableMessageIds.size || isDeletingMessages}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-foreground hover:bg-muted/75 rounded-xl transition-colors disabled:opacity-50"
+                >
+                  <ListChecks className="w-3.5 h-3.5 text-primary" />多选删除消息
+                </button>
+                <button
+                  type="button"
                   onClick={() => { setShowHistoryManager(true); setShowMenu(false); }}
                   className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-foreground hover:bg-muted/75 rounded-xl transition-colors"
                 >
@@ -2102,6 +2299,8 @@ function PersonaChat({ personaId }: { personaId: number }) {
                 }
                 const showState = msg.role === "assistant" && Boolean(msg.emotionalState) && msg.emotionalState !== prevAssistantState;
                 const dayKey = msg.createdAt ? beijingDateKey(new Date(msg.createdAt)) : undefined;
+                const savedMessageId = isSavedChatMessageId(msg.id) ? msg.id : null;
+                const selected = savedMessageId !== null && selectedMessageIds.includes(savedMessageId);
                 return (
                   <Fragment key={msg.id}>
                     {showDateDivider && msg.createdAt && (
@@ -2111,8 +2310,20 @@ function PersonaChat({ personaId }: { personaId: number }) {
                       msg={msg}
                       personaName={persona?.name || "?"}
                       personaAvatarUrl={(persona as { avatarUrl?: string | null } | undefined)?.avatarUrl}
+                      sceneUserName={sceneUserName}
                       showState={showState}
                       ttsEnabled={voiceConfig.data?.ttsEnabled ?? true}
+                      selected={selected}
+                      actions={savedMessageId !== null && (
+                        <ChatMessageActions
+                          selecting={selectingMessages}
+                          selected={selected}
+                          alignRight={msg.role === "user"}
+                          disabled={isDeletingMessages}
+                          onSelect={() => selectMessage(savedMessageId)}
+                          onDelete={() => requestMessageDeletion([savedMessageId])}
+                        />
+                      )}
                     />
                   </Fragment>
                 );
@@ -2120,6 +2331,23 @@ function PersonaChat({ personaId }: { personaId: number }) {
               <div ref={messagesEndRef} />
             </div>
           </div>
+
+          {selectingMessages && (
+            <div className="shrink-0 border-t border-border/60 bg-card px-3 py-2 sm:px-6">
+              <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2">
+                <span aria-live="polite" className="mr-auto px-2 text-sm text-muted-foreground">已选 {selectedMessageIds.length} 条</span>
+                <Button type="button" variant="ghost" size="sm" disabled={isDeletingMessages}
+                  onClick={() => setMessageSelection(null)}>
+                  退出多选
+                </Button>
+                <Button type="button" variant="destructive" size="sm"
+                  disabled={!selectedMessageIds.length || isDeletingMessages}
+                  onClick={() => requestMessageDeletion(selectedMessageIds)}>
+                  <Trash2 className="size-4" aria-hidden="true" />删除所选
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Bottom Composer */}
           <div className="shrink-0 w-full bg-background/88 backdrop-blur-xl border-t border-border/45 px-3 sm:px-6 sm:pr-14 xl:pr-6 pb-3 pt-2.5 z-20 pb-safe">
@@ -2296,6 +2524,17 @@ function PersonaChat({ personaId }: { personaId: number }) {
         </AlertDialogContent>
       </AlertDialog>
 
+      {/* 单条/多选消息删除二次确认 */}
+      <ChatMessageDeletionDialog
+        open={confirmingDeletion}
+        count={confirmationMessageIds.length}
+        includesSceneReply={includesConfirmedSceneReply}
+        submitting={isDeletingMessages}
+        error={deleteError}
+        onCancel={() => { if (!pendingDeleteRef.current) setDeleteConfirmation(null); }}
+        onConfirm={() => void handleDeleteMessages()}
+      />
+
       {/* 清空对话二次确认 */}
       <AlertDialog open={showClearConfirm} onOpenChange={setShowClearConfirm}>
         <AlertDialogContent>
@@ -2418,6 +2657,8 @@ function PersonaChat({ personaId }: { personaId: number }) {
             personaId={personaId}
             sceneName={activeScene.name || "场景"}
             personaName={persona?.name || "人物"}
+            personaAvatarUrl={(persona as { avatarUrl?: string | null } | undefined)?.avatarUrl}
+            sceneUserName={sceneUserName}
             onClose={() => setShowSceneHistoryManager(false)}
             onHistoryChanged={() => { void refetchHistory(); }}
           />

@@ -84,6 +84,12 @@ export async function changeContext(userId:number,personaId:number,action:'start
     }
     await tx.delete(chatSummaries).where(and(eq(chatSummaries.userId,userId),eq(chatSummaries.personaId,personaId)));
     await tx.update(states).set({startAfterMessageId:start,overrides,revision:state.revision+1,updatedAt:new Date()}).where(scope(userId,personaId));
-    return {updated:rows.length,deletedMessages:action==='delete'||action==='clear'?rows.length:0,deletedMemories,backupId,startAfterMessageId:start,revision:state.revision+1};
+    return {
+      updated:rows.length,
+      deletedMessages:action==='delete'||action==='clear'?rows.length:0,
+      deletedMessageIds:action==='delete'||action==='clear'?rows.map(row=>row.id):[],
+      missingMessageIds:[] as number[],
+      deletedMemories,backupId,startAfterMessageId:start,revision:state.revision+1,
+    };
   });
 }

@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, or } from "drizzle-orm";
-import { memories, messages } from "../drizzle/schema";
+import { memories, messages, sceneMemoryStates } from "../drizzle/schema";
 import { memoryReviewProvenance } from "../drizzle/memory-review-schema";
 import {
   getDb, invalidateSceneMessageContext, lockChatContext, lockPersonaForSceneMessageChanges, lockSceneForContext,
 } from "./db";
+import { normalizeSceneMemoryCache, removeSceneMemoryMessageIds } from "./social/scene-memory";
 import { TRPCError } from "@trpc/server";
 
 function backupRoot(): string {
@@ -57,7 +58,14 @@ export async function deleteChatMessagesWithBackup(options: {
     if (selectedMessages.length === 0) {
       // An empty clear-all still cancels generations that have not stored their first message.
       if (requestedIds === undefined) await invalidateSceneMessageContext(tx, context, sceneId);
-      return { deletedMessages: 0, deletedMemories: 0, backupPath: null, backupFileName: null };
+      return {
+        deletedMessages: 0,
+        deletedMemories: 0,
+        deletedMessageIds: [] as number[],
+        missingMessageIds: requestedIds ?? ([] as number[]),
+        backupPath: null,
+        backupFileName: null,
+      };
     }
 
     // Read links after locking the exact message rows that will be deleted.
@@ -99,11 +107,47 @@ export async function deleteChatMessagesWithBackup(options: {
 
     if (linkedIds.size) await tx.delete(memories).where(and(memoryScope, inArray(memories.id, Array.from(linkedIds))));
     await tx.delete(messages).where(and(scope, inArray(messages.id, messageIds)));
+
+    // 按被删消息最小 ID 精准失效受影响的自动摘要/自动事实，保留用户手填事实与独立早期摘要。
+    const minDeletedMessageId = Math.min(...messageIds);
+    const [memRow] = await tx.select().from(sceneMemoryStates)
+      .where(and(
+        eq(sceneMemoryStates.personaId, personaId),
+        eq(sceneMemoryStates.userId, userId),
+        eq(sceneMemoryStates.sceneId, sceneId),
+      )).limit(1).for("update");
+    if (memRow?.cache) {
+      const normalized = normalizeSceneMemoryCache(memRow.cache);
+      if (normalized) {
+        const cleanedRecent = removeSceneMemoryMessageIds(normalized, messageIds);
+        const keepSummary = requestedIds !== undefined
+          && typeof cleanedRecent.summarySourceMaxMessageId === "number"
+          && cleanedRecent.summarySourceMaxMessageId < minDeletedMessageId;
+        const keptFacts = cleanedRecent.pinnedFacts.filter(fact =>
+          fact.source === "user"
+          || (requestedIds !== undefined && typeof fact.sourceMaxMessageId === "number" && fact.sourceMaxMessageId < minDeletedMessageId),
+        );
+        await tx.update(sceneMemoryStates).set({
+          cache: {
+            ...cleanedRecent,
+            summary: keepSummary ? cleanedRecent.summary : null,
+            summarySourceMaxMessageId: keepSummary ? cleanedRecent.summarySourceMaxMessageId : undefined,
+            pinnedFacts: keptFacts,
+            updatedAt: new Date().toISOString(),
+          },
+          updatedAt: new Date(),
+        }).where(eq(sceneMemoryStates.id, memRow.id));
+      }
+    }
+
     await invalidateSceneMessageContext(tx, context, sceneId);
 
+    const missingMessageIds = requestedIds ? requestedIds.filter(id => !selectedIds.has(id)) : [];
     return {
       deletedMessages: selectedMessages.length,
       deletedMemories: linkedMemories.length,
+      deletedMessageIds: messageIds,
+      missingMessageIds,
       backupPath,
       backupFileName,
     };

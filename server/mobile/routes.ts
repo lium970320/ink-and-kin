@@ -7,6 +7,10 @@ import { ENV } from "../_core/env";
 import { verifyPassword } from "../_core/password";
 import { rateLimiter, RATE_LIMITS, type RateLimitRule } from "../_core/rate-limit";
 import * as db from "../db";
+import { changeContext } from "../chat/context-state";
+import { deleteChatMessagesWithBackup } from "../chat-history-management";
+import { buildInitialSceneMemoryCache, normalizeSceneMemoryCache, normalizeSceneMemoryPinnedFact } from "../social/scene-memory";
+import { extractSceneConfirmedFacts, refreshSceneMemorySummary } from "../social/scene-memory-service";
 import { listMobileMessages, mobileSceneState, runMobileTurn, stopMobileDeviceTurns, stopMobileTurn } from "./chat";
 import { apkFileName, getMobileApkInfo, getMobileNetwork, mobileIdentity, pairLink } from "./network";
 import { mobileSettingsForUser } from "./router";
@@ -212,5 +216,101 @@ export function registerMobileRoutes(app: Express) {
     const result = await runMobileTurn(user.id, deviceId, personaIdSchema.parse(req.params.personaId),
       { ...input, kind: "image", text: input.caption });
     res.json({ ok: true, ...result });
+  }));
+
+  mobile.post("/personas/:personaId/context-messages/delete", authenticated(async (req, res, { user }) => {
+    const personaId = personaIdSchema.parse(req.params.personaId);
+    const input = z.object({
+      sceneId: messageIdSchema.nullable().optional(),
+      messageIds: z.array(messageIdSchema).max(500).optional(),
+      clearAll: z.boolean().optional(),
+      deleteLinkedMemories: z.boolean().default(false),
+    }).parse(req.body);
+    if (!await db.getPersonaById(personaId, user.id)) { fail(res, 404, "角色不存在。"); return; }
+    if (input.sceneId != null) {
+      const scene = await db.getSceneById(input.sceneId);
+      if (!scene || (!scene.isBuiltin && scene.userId !== user.id)) { fail(res, 404, "场景不存在。"); return; }
+      const result = await deleteChatMessagesWithBackup({
+        personaId,
+        userId: user.id,
+        sceneId: input.sceneId,
+        messageIds: input.clearAll ? undefined : input.messageIds,
+        deleteLinkedMemories: input.deleteLinkedMemories,
+        resetRuntimeCaches: true,
+      });
+      res.json({ ok: true, ...result });
+      return;
+    }
+    if (!input.clearAll && (!input.messageIds || input.messageIds.length === 0)) {
+      fail(res, 400, "请选择要删除的消息。");
+      return;
+    }
+    const result = await changeContext(
+      user.id,
+      personaId,
+      input.clearAll ? "clear" : "delete",
+      { messageIds: input.messageIds, deleteLinkedMemories: input.deleteLinkedMemories },
+    );
+    res.json({ ok: true, ...result });
+  }));
+
+  mobile.get("/scenes/:sceneId/detail", authenticated(async (req, res, { user }) => {
+    const sceneId = personaIdSchema.parse(req.params.sceneId);
+    const personaId = req.query.personaId ? personaIdSchema.parse(req.query.personaId) : null;
+    const scene = await db.getSceneById(sceneId);
+    if (!scene || (!scene.isBuiltin && scene.userId !== user.id)) { fail(res, 404, "场景不存在。"); return; }
+    let memory: unknown = null;
+    if (personaId !== null) {
+      if (!await db.getPersonaById(personaId, user.id)) { fail(res, 404, "角色不存在。"); return; }
+      memory = await db.getSceneMemoryStateSnapshot(personaId, user.id, sceneId);
+    }
+    res.json({ ok: true, scene, memory });
+  }));
+
+  mobile.post("/scenes/:sceneId/memory-action", authenticated(async (req, res, { user }) => {
+    const sceneId = personaIdSchema.parse(req.params.sceneId);
+    const input = z.object({
+      personaId: personaIdSchema,
+      action: z.enum(["refresh_summary", "extract_facts", "update_summary", "add_fact", "remove_fact", "clear_memory"]),
+      summary: z.string().max(2000).optional(),
+      fact: z.string().max(320).optional(),
+      factId: z.string().max(80).optional(),
+    }).parse(req.body);
+    if (!await db.getPersonaById(input.personaId, user.id)) { fail(res, 404, "角色不存在。"); return; }
+    const scene = await db.getSceneById(sceneId);
+    if (!scene || (!scene.isBuiltin && scene.userId !== user.id)) { fail(res, 404, "场景不存在。"); return; }
+
+    if (input.action === "refresh_summary") {
+      await refreshSceneMemorySummary({ personaId: input.personaId, userId: user.id, sceneId });
+    } else if (input.action === "extract_facts") {
+      await extractSceneConfirmedFacts({ personaId: input.personaId, userId: user.id, sceneId });
+    } else if (input.action === "update_summary") {
+      await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => ({
+        cache: {
+          ...(current.cache ?? buildInitialSceneMemoryCache()),
+          summary: input.summary?.trim() || null,
+          updatedAt: new Date().toISOString(),
+        },
+      }));
+    } else if (input.action === "add_fact" && input.fact?.trim()) {
+      const normalized = normalizeSceneMemoryPinnedFact({ fact: input.fact.trim(), source: "user", createdAt: new Date().toISOString() });
+      if (normalized) {
+        await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => {
+          const base = normalizeSceneMemoryCache(current.cache) ?? buildInitialSceneMemoryCache();
+          return { cache: { ...base, pinnedFacts: [...base.pinnedFacts, normalized].slice(-20), updatedAt: new Date().toISOString() } };
+        });
+      }
+    } else if (input.action === "remove_fact" && input.factId) {
+      await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, current => {
+        const base = normalizeSceneMemoryCache(current.cache) ?? buildInitialSceneMemoryCache();
+        return { cache: { ...base, pinnedFacts: base.pinnedFacts.filter(f => f.id !== input.factId), updatedAt: new Date().toISOString() } };
+      });
+    } else if (input.action === "clear_memory") {
+      await db.mutateSceneMemoryState(input.personaId, user.id, sceneId, () => ({
+        cache: buildInitialSceneMemoryCache(),
+      }));
+    }
+    const memory = await db.getSceneMemoryStateSnapshot(input.personaId, user.id, sceneId);
+    res.json({ ok: true, memory });
   }));
 }
