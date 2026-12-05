@@ -78,8 +78,8 @@ object NotificationHelper {
         }
 
         return NotificationCompat.Builder(context, CHANNEL_DAEMON)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("书中人直连")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("书中人")
             .setContentText(statusText)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -126,7 +126,7 @@ object NotificationHelper {
         val title = if (isProactive) "$personaName · 主动问候" else personaName
 
         val notif = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(preview)
             .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
@@ -173,12 +173,15 @@ class LanConnectionService : Service() {
         if (!app.sessionStore.isAuthenticated || !app.sessionStore.keepAliveEnabled ||
             !promoteToForeground(app.realtimeHub.connectionState.value, app.sessionStore.baseUrl)
         ) {
+            running = false
+            starting = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
         running = true
+        starting = false
         app.realtimeHub.ensureConnected()
         return START_NOT_STICKY
     }
@@ -200,6 +203,8 @@ class LanConnectionService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        running = false
+        starting = false
         val app = application as InkAndKinApp
         if (!app.isInForeground.value) app.realtimeHub.disconnect()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -208,6 +213,7 @@ class LanConnectionService : Service() {
 
     override fun onDestroy() {
         running = false
+        starting = false
         serviceScope.cancel()
         val app = application as InkAndKinApp
         if (!app.isInForeground.value) app.realtimeHub.disconnect()
@@ -221,14 +227,39 @@ class LanConnectionService : Service() {
         var running = false
             private set
 
+        @Volatile
+        private var starting = false
+
+        val runningOrStarting: Boolean
+            get() = running || starting
+
+        fun refreshNotification(context: Context) {
+            val app = context.applicationContext as? InkAndKinApp ?: return
+            if (!running || !app.sessionStore.isAuthenticated || !app.sessionStore.keepAliveEnabled) return
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(
+                NotificationHelper.SERVICE_NOTIFICATION_ID,
+                NotificationHelper.buildDaemonNotification(
+                    app,
+                    app.realtimeHub.connectionState.value,
+                    app.sessionStore.baseUrl
+                )
+            )
+        }
+
         fun syncServiceState(context: Context) {
             val app = context.applicationContext as? InkAndKinApp ?: return
             val intent = Intent(app, LanConnectionService::class.java)
             if (app.sessionStore.isAuthenticated && app.sessionStore.keepAliveEnabled) {
-                if (app.isInForeground.value && !running) {
-                    runCatching { ContextCompat.startForegroundService(app, intent) }
+                if (app.isInForeground.value && !running && !starting) {
+                    starting = true
+                    val ok = runCatching { ContextCompat.startForegroundService(app, intent) }.isSuccess
+                    if (!ok) starting = false
+                } else if (running) {
+                    refreshNotification(app)
                 }
             } else {
+                starting = false
                 runCatching { app.stopService(intent) }
             }
         }

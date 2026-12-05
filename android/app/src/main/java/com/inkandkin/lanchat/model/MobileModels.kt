@@ -166,12 +166,23 @@ data class PersonaSummaryDto(
     val scheduleSummary: String? = null,
     val lastMessagePreview: String? = null,
     val lastMessageAt: String? = null,
-    val immersiveDailyScene: Boolean = false
+    val immersiveDailyScene: Boolean = false,
+    val analysisStatus: String = "ready",
+    val analysisProgress: Int = 100,
+    val llmProvider: String? = null,
+    val sceneUserName: String? = null
 )
 
 @Serializable
 data class PersonasResponseDto(
     val personas: List<PersonaSummaryDto> = emptyList()
+)
+
+@Serializable
+data class MobileScenePartDto(
+    val kind: String = "unattributed",
+    val text: String = "",
+    val speaker: String? = null
 )
 
 @Serializable
@@ -195,7 +206,8 @@ data class MobileMessageDto(
     val createdAt: String = "",
     val clientMsgId: String? = null,
     val replyToMessageId: Long? = null,
-    val turnId: String? = null
+    val turnId: String? = null,
+    val sceneParts: List<MobileScenePartDto>? = null
 ) {
     val isUser: Boolean get() = role.equals("user", ignoreCase = true)
     val isAssistant: Boolean get() = !isUser
@@ -266,12 +278,13 @@ data class MobileSettingsDto(
 @Serializable
 data class MobileVersionDto(
     val available: Boolean = true,
-    val versionName: String = "1.0.0",
+    val versionName: String? = "1.0.0",
     val versionCode: Int = 1,
     val sizeBytes: Long = 0L,
-    val sha256: String = "",
-    val updatedAt: String = "",
-    val downloadUrl: String? = null
+    val sha256: String? = "",
+    val updatedAt: String? = "",
+    val downloadUrl: String? = null,
+    val notes: String? = null
 )
 
 enum class SendStatus {
@@ -310,7 +323,8 @@ data class ChatMessageItem(
     val localPreviewUri: String? = null,
     val quotedSummary: String? = null,
     val createdLocalEpochMs: Long = System.currentTimeMillis(),
-    val retryPayload: RetryPayload? = null
+    val retryPayload: RetryPayload? = null,
+    val anchorServerId: Long = 0L
 ) {
     val id: Long get() = dto.id
 }

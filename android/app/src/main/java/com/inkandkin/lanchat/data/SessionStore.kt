@@ -78,6 +78,14 @@ class SessionStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_PLAY_VOICE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_VOICE, value).apply()
 
+    var themePresetKey: String
+        get() = prefs.getString(KEY_THEME_PRESET, "dopamine_pop") ?: "dopamine_pop"
+        set(value) = prefs.edit().putString(KEY_THEME_PRESET, value).apply()
+
+    var themeAppearanceKey: String
+        get() = prefs.getString(KEY_THEME_APPEARANCE, "system") ?: "system"
+        set(value) = prefs.edit().putString(KEY_THEME_APPEARANCE, value).apply()
+
     val isAuthenticated: Boolean
         get() = snapshot() != null
 
@@ -213,6 +221,8 @@ class SessionStore(context: Context) {
         private const val KEY_LAST_PERSONA_ID = "last_persona_id"
         private const val KEY_KEEP_ALIVE = "keep_alive_enabled"
         private const val KEY_AUTO_PLAY_VOICE = "auto_play_voice"
+        private const val KEY_THEME_PRESET = "app_theme_preset_v1"
+        private const val KEY_THEME_APPEARANCE = "app_theme_appearance_v1"
         private const val KEY_CACHED_PERSONAS = "cached_personas_v1"
         private const val KEY_CACHED_MESSAGES_PREFIX = "cached_messages_v1_"
 

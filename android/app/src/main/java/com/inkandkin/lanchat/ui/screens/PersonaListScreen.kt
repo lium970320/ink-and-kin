@@ -1,8 +1,18 @@
 package com.inkandkin.lanchat.ui.screens
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,7 +22,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -22,28 +31,41 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.inkandkin.lanchat.data.UrlResolver
+import com.inkandkin.lanchat.data.appLabel
 import com.inkandkin.lanchat.model.ConnectionState
+import com.inkandkin.lanchat.model.LobbyStatsDto
 import com.inkandkin.lanchat.model.PersonaSummaryDto
 import com.inkandkin.lanchat.ui.InkAndKinUiState
 import com.inkandkin.lanchat.ui.theme.LocalInkAndKinPalette
@@ -56,108 +78,183 @@ import java.time.format.DateTimeFormatter
 fun PersonaListScreen(
     state: InkAndKinUiState,
     onSelectPersona: (Int) -> Unit,
+    onEditPersona: (Int) -> Unit,
+    onCreatePersona: () -> Unit,
+    onOpenQrScanner: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val palette = LocalInkAndKinPalette.current
+    val haptic = LocalHapticFeedback.current
+    val serverTitle = state.serverKind?.appLabel ?: "书中人 · Mirrai"
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.pageBg)
     ) {
-        // 顶部静奢导航栏
-        Surface(
-            color = palette.barBg,
-            shadowElevation = 0.5.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 顶部静奢导航栏
+            Surface(
+                color = palette.barBg,
+                shadowElevation = 0.5.dp,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "书中人",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    LanStatusPill(
-                        connectionState = state.connectionState,
-                        onClick = onOpenSettings
-                    )
-                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = serverTitle,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        LanStatusPill(
+                            connectionState = state.connectionState,
+                            onClick = onOpenSettings
+                        )
+                    }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onRefresh) {
-                        if (state.isLoadingPersonas) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onOpenQrScanner) {
                             Icon(
-                                imageVector = Icons.Outlined.Refresh,
-                                contentDescription = "刷新列表",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                imageVector = Icons.Outlined.QrCodeScanner,
+                                contentDescription = "扫码切换或配对服务器",
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
+                        IconButton(onClick = onRefresh) {
+                            if (state.isLoadingPersonas) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = "刷新列表",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "连接与通知设置",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            }
+
+            if (state.personas.isEmpty() && !state.isLoadingPersonas) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "暂无角色或正在等待电脑响应",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "可点击右下角「新建分身」立即创建陪伴角色，或点击右上角刷新同步电脑列表。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.subtleText
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 12.dp,
+                        bottom = 96.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    state.lobbyStats?.let { stats ->
+                        item(key = "lobby_stats_row") {
+                            LobbyStatsStrip(stats = stats)
+                        }
+                    }
+
+                    items(state.personas, key = { it.id }) { persona ->
+                        val isTyping = state.typingByPersona[persona.id] == true
+                        val activeSceneTitle = state.activeSceneTitleByPersona.getOrDefault(persona.id, persona.activeSceneTitle)
+                        PersonaCard(
+                            baseUrl = state.baseUrl,
+                            persona = persona,
+                            isTyping = isTyping,
+                            activeSceneTitle = activeSceneTitle,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectPersona(persona.id)
+                            },
+                            onEdit = { onEditPersona(persona.id) }
                         )
                     }
                 }
             }
         }
 
-        if (state.personas.isEmpty() && !state.isLoadingPersonas) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center
+        ExtendedFloatingActionButton(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCreatePersona()
+            },
+            icon = { Icon(Icons.Outlined.Add, contentDescription = null) },
+            text = { Text("新建分身") },
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp)
+        )
+    }
+}
+
+@Composable
+private fun LobbyStatsStrip(stats: LobbyStatsDto) {
+    val palette = LocalInkAndKinPalette.current
+    val items = listOf(
+        "分身" to "${stats.personaCount}",
+        "对话" to "${stats.totalMessages}",
+        "记忆" to "${stats.totalMemories}",
+        "相伴天" to "${stats.activeDays}"
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items.forEach { (label, num) ->
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.cardBg,
+                border = BorderStroke(0.7.dp, palette.cardBorder),
+                modifier = Modifier.weight(1f)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                     Text(
-                        text = "暂无角色或正在等待台式机响应",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = num,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "确认电脑上的书中人 正在运行后，点击右上角刷新即可同步角色列表",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
                         color = palette.subtleText
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .navigationBarsPadding(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(state.personas, key = { it.id }) { persona ->
-                    val isTyping = state.typingByPersona[persona.id] == true
-                    val activeSceneTitle = state.activeSceneTitleByPersona.getOrDefault(persona.id, persona.activeSceneTitle)
-                    PersonaCard(
-                        baseUrl = state.baseUrl,
-                        persona = persona,
-                        isTyping = isTyping,
-                        activeSceneTitle = activeSceneTitle,
-                        onClick = { onSelectPersona(persona.id) }
                     )
                 }
             }
@@ -171,6 +268,17 @@ fun LanStatusPill(
     onClick: () -> Unit
 ) {
     val palette = LocalInkAndKinPalette.current
+    val pulseTransition = rememberInfiniteTransition(label = "lanPulse")
+    val dotAlpha by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (connectionState == ConnectionState.CONNECTED) 0.55f else 0.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "lanDotAlpha"
+    )
+
     val (dotColor, label) = when (connectionState) {
         ConnectionState.CONNECTED -> palette.onlineDot to "局域网在线"
         ConnectionState.CONNECTING -> palette.warningDot to "重连中…"
@@ -192,6 +300,7 @@ fun LanStatusPill(
             Box(
                 modifier = Modifier
                     .size(7.dp)
+                    .alpha(dotAlpha)
                     .clip(CircleShape)
                     .background(dotColor)
             )
@@ -211,19 +320,31 @@ private fun PersonaCard(
     persona: PersonaSummaryDto,
     isTyping: Boolean,
     activeSceneTitle: String?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onEdit: () -> Unit
 ) {
     val palette = LocalInkAndKinPalette.current
     val resolvedAvatar = UrlResolver.resolveMediaUrl(baseUrl, persona.avatarUrl)
+    val interact = remember { MutableInteractionSource() }
+    val pressed by interact.collectIsPressedAsState()
+    val cardScale by animateFloatAsState(
+        targetValue = if (pressed) 0.982f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "personaCardScale"
+    )
 
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = palette.cardBg,
         border = BorderStroke(0.8.dp, palette.cardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(interactionSource = interact, indication = null, onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 15.dp, vertical = 14.dp),
@@ -264,7 +385,7 @@ private fun PersonaCard(
                                 color = palette.chipBg
                             ) {
                                 Text(
-                                    text = persona.emotionalState,
+                                    text = formatEmotionBadge(persona.emotionalState),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = palette.chipContent,
                                     maxLines = 1,
@@ -274,13 +395,26 @@ private fun PersonaCard(
                         }
                     }
 
-                    val timeStr = formatFriendlyTimestamp(persona.lastMessageAt)
-                    if (timeStr.isNotEmpty()) {
-                        Text(
-                            text = timeStr,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.subtleText
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val timeStr = formatFriendlyTimestamp(persona.lastMessageAt)
+                        if (timeStr.isNotEmpty()) {
+                            Text(
+                                text = timeStr,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.subtleText
+                            )
+                        }
+                        IconButton(
+                            onClick = onEdit,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = "编辑角色画像",
+                                tint = palette.subtleText,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
                 }
 
@@ -388,6 +522,16 @@ private fun PersonaCard(
     }
 }
 
+private fun formatEmotionBadge(raw: String): String = when (raw.lowercase()) {
+    "warm" -> "温柔"
+    "happy" -> "愉悦"
+    "playful" -> "俏皮"
+    "nostalgic" -> "怀旧"
+    "melancholy" -> "微澜"
+    "distant" -> "克制"
+    else -> raw
+}
+
 @Composable
 fun PersonaAvatar(
     avatarUrl: String?,
@@ -396,24 +540,30 @@ fun PersonaAvatar(
 ) {
     val palette = LocalInkAndKinPalette.current
     val initial = name.trim().firstOrNull()?.toString() ?: "M"
+    var imageLoaded by remember(avatarUrl) { mutableStateOf(false) }
 
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
+        color = palette.chipBg,
         border = BorderStroke(0.8.dp, palette.cardBorder),
         modifier = Modifier.size(sizeDp.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = initial,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
+            if (!imageLoaded || avatarUrl.isNullOrBlank()) {
+                Text(
+                    text = initial,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.chipContent
+                )
+            }
             if (!avatarUrl.isNullOrBlank()) {
                 AsyncImage(
                     model = avatarUrl,
-                    contentDescription = name,
+                    contentDescription = "$name 的头像",
                     contentScale = ContentScale.Crop,
+                    onLoading = { imageLoaded = false },
+                    onSuccess = { imageLoaded = true },
+                    onError = { imageLoaded = false },
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(CircleShape)
@@ -423,17 +573,20 @@ fun PersonaAvatar(
     }
 }
 
-fun formatFriendlyTimestamp(isoString: String?): String {
-    if (isoString.isNullOrBlank()) return ""
-    return runCatching {
-        val instant = Instant.parse(isoString.trim())
+internal fun formatFriendlyTimestamp(iso: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    return try {
+        val instant = Instant.parse(iso)
         val zone = ZoneId.systemDefault()
         val zdt = instant.atZone(zone)
         val today = LocalDate.now(zone)
-        if (zdt.toLocalDate() == today) {
-            zdt.format(DateTimeFormatter.ofPattern("HH:mm"))
-        } else {
-            zdt.format(DateTimeFormatter.ofPattern("MM-dd"))
+        when {
+            zdt.toLocalDate() == today -> zdt.format(DateTimeFormatter.ofPattern("HH:mm"))
+            zdt.toLocalDate() == today.minusDays(1) -> "昨天"
+            zdt.year == today.year -> zdt.format(DateTimeFormatter.ofPattern("MM-dd"))
+            else -> zdt.format(DateTimeFormatter.ofPattern("yy-MM-dd"))
         }
-    }.getOrDefault("")
+    } catch (_: Exception) {
+        ""
+    }
 }

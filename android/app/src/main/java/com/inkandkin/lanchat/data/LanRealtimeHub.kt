@@ -2,9 +2,9 @@ package com.inkandkin.lanchat.data
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
+import android.os.SystemClock
 import com.inkandkin.lanchat.model.ConnectionState
 import com.inkandkin.lanchat.model.MobileMessageDto
 import kotlinx.coroutines.CoroutineScope
@@ -31,14 +31,17 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Dispatcher
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.util.concurrent.TimeUnit
 
 sealed interface WsDownstreamEvent {
     data object Connected : WsDownstreamEvent
     data object ReconnectedSyncNeeded : WsDownstreamEvent
+    data object ForegroundSyncNeeded : WsDownstreamEvent
     data class Typing(val personaId: Int, val isTyping: Boolean) : WsDownstreamEvent
     data class Bubble(
         val personaId: Int,
@@ -73,16 +76,16 @@ class LanRealtimeHub(
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
-    private val socketClient = apiClient.okHttpClient.newBuilder().addInterceptor { chain ->
-        val request = chain.request()
-        val session = request.tag(MobileSession::class.java) ?: throw java.io.IOException("缺少会话")
-        if (!sessionStore.isCurrent(session) || apiClient.probeBlocking(session.baseUrl)?.kind != session.kind ||
-            !sessionStore.isCurrent(session)
-        ) {
-            throw java.io.IOException("服务器身份不匹配或暂不可达")
+    private val socketClient = apiClient.okHttpClient.newBuilder()
+        .dispatcher(Dispatcher())
+        .pingInterval(20, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val session = request.tag(MobileSession::class.java) ?: throw java.io.IOException("缺少会话")
+            apiClient.verifyCurrentSessionOrigin(session)
+            chain.proceed(request)
         }
-        chain.proceed(request)
-    }.build()
+        .build()
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -102,17 +105,75 @@ class LanRealtimeHub(
     private var webSocket: WebSocket? = null
 
     @Volatile
+    private var activeSocketToken: Long = 0L
+
+    @Volatile
+    private var lastServerActivityAt: Long = 0L
+
+    @Volatile
     private var activeWsUrl: String = ""
     private var activeSession: MobileSession? = null
 
     private var reconnectJob: Job? = null
     private var pingJob: Job? = null
+    private var probeAliveJob: Job? = null
     private var reconnectAttempts: Int = 0
     private var shouldStayConnected: Boolean = false
     private val lastTypingSentAt = HashMap<Int, Long>()
+    private var lastObservedNetwork: Network? = runCatching { connectivityManager?.activeNetwork }.getOrNull()
 
     init {
         registerNetworkCallback()
+    }
+
+    @Synchronized
+    fun onAppForegrounded() {
+        apiClient.evictIdleConnections()
+        val session = sessionStore.snapshot() ?: return
+        shouldStayConnected = true
+        val targetWsUrl = UrlResolver.buildWebSocketUrl(session.baseUrl)
+        val ws = webSocket
+        val looksConnected = ws != null &&
+            activeWsUrl == targetWsUrl &&
+            activeSession?.activation == session.activation &&
+            _connectionState.value == ConnectionState.CONNECTED
+
+        if (!looksConnected) {
+            reconnectAttempts = 0
+            ensureConnected(forceReconnect = true)
+            return
+        }
+
+        // 回前台时立即通知业务层做一次增量补拉，防止后台冻结期间遗漏消息
+        publish(session, WsDownstreamEvent.ForegroundSyncNeeded)
+
+        // 若近期未收到服务端任何回包，立即发一次应用层 ping 并在 3.2 秒内验活，假死则秒重连
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastServerActivityAt > 6_000L) {
+            val token = activeSocketToken
+            val pingSentAt = now
+            val sent = runCatching {
+                val pingMsg = buildJsonObject {
+                    put("type", "ping")
+                    put("ts", System.currentTimeMillis())
+                }
+                ws.send(pingMsg.toString())
+            }.getOrDefault(false)
+            if (!sent) {
+                ensureConnected(forceReconnect = true)
+                return
+            }
+            probeAliveJob?.cancel()
+            probeAliveJob = scope.launch {
+                delay(3_200L)
+                synchronized(this@LanRealtimeHub) {
+                    if (shouldStayConnected && activeSocketToken == token && lastServerActivityAt < pingSentAt) {
+                        reconnectAttempts = 0
+                        ensureConnected(forceReconnect = true)
+                    }
+                }
+            }
+        }
     }
 
     @Synchronized
@@ -130,14 +191,17 @@ class LanRealtimeHub(
             return
         }
         reconnectJob?.cancel()
+        probeAliveJob?.cancel()
         openSocketInternal(targetWsUrl, session)
     }
 
     @Synchronized
     fun disconnect(markExpired: Boolean = false) {
         shouldStayConnected = false
+        activeSocketToken++
         reconnectJob?.cancel()
         pingJob?.cancel()
+        probeAliveJob?.cancel()
         val old = webSocket
         webSocket = null
         activeWsUrl = ""
@@ -174,8 +238,10 @@ class LanRealtimeHub(
     @Synchronized
     private fun openSocketInternal(wsUrl: String, session: MobileSession) {
         pingJob?.cancel()
+        probeAliveJob?.cancel()
         val prev = webSocket
         webSocket = null
+        val token = ++activeSocketToken
         runCatching { prev?.cancel() }
 
         activeWsUrl = wsUrl
@@ -190,16 +256,24 @@ class LanRealtimeHub(
 
         val ws = socketClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (this@LanRealtimeHub.webSocket !== webSocket || !sessionStore.isCurrent(session)) return
-                reconnectAttempts = 0
-                _connectionState.value = ConnectionState.CONNECTED
-                startPingLoop(webSocket)
-                publish(session, WsDownstreamEvent.Connected)
-                publish(session, WsDownstreamEvent.ReconnectedSyncNeeded)
+                synchronized(this@LanRealtimeHub) {
+                    if (activeSocketToken != token || !sessionStore.isCurrent(session)) {
+                        runCatching { webSocket.close(1000, "Stale socket") }
+                        return
+                    }
+                    this@LanRealtimeHub.webSocket = webSocket
+                    lastServerActivityAt = SystemClock.elapsedRealtime()
+                    reconnectAttempts = 0
+                    _connectionState.value = ConnectionState.CONNECTED
+                    startPingLoop(webSocket, token)
+                    publish(session, WsDownstreamEvent.Connected)
+                    publish(session, WsDownstreamEvent.ReconnectedSyncNeeded)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (this@LanRealtimeHub.webSocket !== webSocket || !sessionStore.isCurrent(session)) return
+                if (activeSocketToken != token || !sessionStore.isCurrent(session)) return
+                lastServerActivityAt = SystemClock.elapsedRealtime()
                 handleIncomingJson(text, session)
             }
 
@@ -208,47 +282,74 @@ class LanRealtimeHub(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (this@LanRealtimeHub.webSocket !== webSocket || !sessionStore.isCurrent(session)) return
-                this@LanRealtimeHub.webSocket = null
-                pingJob?.cancel()
-                if (code == 4001 || code == 4003 || code == 1008) {
-                    disconnect(markExpired = true)
-                } else if (shouldStayConnected) {
-                    _connectionState.value = ConnectionState.DISCONNECTED
-                    scheduleReconnect()
-                } else {
-                    _connectionState.value = ConnectionState.DISCONNECTED
+                synchronized(this@LanRealtimeHub) {
+                    if (activeSocketToken != token || !sessionStore.isCurrent(session)) return
+                    this@LanRealtimeHub.webSocket = null
+                    pingJob?.cancel()
+                    probeAliveJob?.cancel()
+                    if (code == 4001 || code == 4003) {
+                        disconnect(markExpired = true)
+                    } else if (shouldStayConnected) {
+                        _connectionState.value = ConnectionState.DISCONNECTED
+                        scheduleReconnect()
+                    } else {
+                        _connectionState.value = ConnectionState.DISCONNECTED
+                    }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (this@LanRealtimeHub.webSocket !== webSocket || !sessionStore.isCurrent(session)) return
-                this@LanRealtimeHub.webSocket = null
-                pingJob?.cancel()
-                if (response?.code == 401 || response?.code == 403) {
-                    disconnect(markExpired = true)
-                    return
-                }
-                _connectionState.value = ConnectionState.DISCONNECTED
-                if (shouldStayConnected) {
-                    scheduleReconnect()
+                synchronized(this@LanRealtimeHub) {
+                    if (activeSocketToken != token || !sessionStore.isCurrent(session)) return
+                    this@LanRealtimeHub.webSocket = null
+                    pingJob?.cancel()
+                    probeAliveJob?.cancel()
+                    if (response?.code == 401) {
+                        disconnect(markExpired = true)
+                        return
+                    }
+                    _connectionState.value = ConnectionState.DISCONNECTED
+                    if (shouldStayConnected) {
+                        scheduleReconnect()
+                    }
                 }
             }
         })
-        this.webSocket = ws
+        if (activeSocketToken == token && _connectionState.value == ConnectionState.CONNECTING) {
+            this.webSocket = ws
+        }
     }
 
-    private fun startPingLoop(targetWs: WebSocket) {
+    private fun startPingLoop(targetWs: WebSocket, token: Long) {
         pingJob?.cancel()
         pingJob = scope.launch {
-            while (isActive && webSocket === targetWs) {
-                delay(25_000L)
-                if (webSocket === targetWs) {
-                    val pingMsg = buildJsonObject {
-                        put("type", "ping")
-                        put("ts", System.currentTimeMillis())
+            while (isActive && activeSocketToken == token && webSocket === targetWs) {
+                delay(20_000L)
+                if (activeSocketToken != token || webSocket !== targetWs) break
+                val sentAt = SystemClock.elapsedRealtime()
+                val pingMsg = buildJsonObject {
+                    put("type", "ping")
+                    put("ts", System.currentTimeMillis())
+                }
+                val sent = runCatching { targetWs.send(pingMsg.toString()) }.getOrDefault(false)
+                if (!sent) {
+                    synchronized(this@LanRealtimeHub) {
+                        if (shouldStayConnected && activeSocketToken == token) {
+                            ensureConnected(forceReconnect = true)
+                        }
                     }
-                    runCatching { targetWs.send(pingMsg.toString()) }
+                    break
+                }
+                delay(7_500L)
+                if (activeSocketToken != token || webSocket !== targetWs) break
+                if (lastServerActivityAt < sentAt) {
+                    synchronized(this@LanRealtimeHub) {
+                        if (shouldStayConnected && activeSocketToken == token && lastServerActivityAt < sentAt) {
+                            reconnectAttempts = 0
+                            ensureConnected(forceReconnect = true)
+                        }
+                    }
+                    break
                 }
             }
         }
@@ -352,16 +453,61 @@ class LanRealtimeHub(
     private fun registerNetworkCallback() {
         val cm = connectivityManager ?: return
         runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (shouldStayConnected && sessionStore.isAuthenticated &&
-                        _connectionState.value != ConnectionState.CONNECTED
-                    ) {
-                        reconnectAttempts = 0
-                        ensureConnected(forceReconnect = true)
+                    synchronized(this@LanRealtimeHub) {
+                        val networkChanged = lastObservedNetwork != null && lastObservedNetwork != network
+                        val recoveredFromLost = lastObservedNetwork == null
+                        lastObservedNetwork = network
+                        // 冷启动注册回调瞬间系统会立即通知当前已有网络，不无故作废刚建立的身份核验与首包请求
+                        if (!networkChanged && !recoveredFromLost) {
+                            if (shouldStayConnected && sessionStore.isAuthenticated &&
+                                _connectionState.value == ConnectionState.DISCONNECTED
+                            ) {
+                                reconnectAttempts = 0
+                                ensureConnected(forceReconnect = true)
+                            }
+                            return
+                        }
+                        apiClient.invalidateServerIdentity()
+                        apiClient.evictIdleConnections()
+                        if (shouldStayConnected && sessionStore.isAuthenticated) {
+                            reconnectAttempts = 0
+                            ensureConnected(forceReconnect = true)
+                        }
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    synchronized(this@LanRealtimeHub) {
+                        if (lastObservedNetwork != null && lastObservedNetwork != network) {
+                            lastObservedNetwork = network
+                            apiClient.invalidateServerIdentity()
+                            apiClient.evictIdleConnections()
+                            if (shouldStayConnected && sessionStore.isAuthenticated) {
+                                reconnectAttempts = 0
+                                ensureConnected(forceReconnect = true)
+                            }
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    synchronized(this@LanRealtimeHub) {
+                        if (lastObservedNetwork == network) {
+                            lastObservedNetwork = null
+                        }
+                        apiClient.invalidateServerIdentity()
+                        apiClient.evictIdleConnections()
+                        if (shouldStayConnected && lastObservedNetwork == null) {
+                            activeSocketToken++
+                            pingJob?.cancel()
+                            probeAliveJob?.cancel()
+                            val old = webSocket
+                            webSocket = null
+                            runCatching { old?.cancel() }
+                            _connectionState.value = ConnectionState.DISCONNECTED
+                        }
                     }
                 }
             })

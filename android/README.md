@@ -1,30 +1,70 @@
-# 书中人直连 · Android
+# 书中人直连 · Android（v1.2.13）
 
-这是书中人自托管服务器的 Android 客户端，基于 Kotlin 2.0、Jetpack Compose 与 Material 3。应用 ID 为 `com.inkandkin.lanchat`，支持 Android 8.0 及以上。客户端代码源自 Mirrai，书中人使用独立的应用包和发现协议。
+这是「书中人（Ink & Kin）」自托管服务器的 Android 原生客户端，基于 Kotlin 2.0、Jetpack Compose 与 Material 3 构建。当前版本为 **1.2.13（`versionCode = 16`）**，应用包名为 `com.inkandkin.lanchat`，支持 Android 8.0（API 26）及以上系统。
 
-## 在书中人和 Mirrai 之间切换
+## 核心能力
 
-书中人直连支持书中人移动协议 v1 和 Mirrai 1.x 移动服务。用相机在手机上扫描各自的配对二维码，也可以通过本 App 的局域网发现或手动地址完成配对。配对后，打开 **设置 → 已保存的服务器** 切换。要绑定新服务器，点 **添加服务器**。同一局域网内可发现两种服务。
+1. **双服务端协议无缝保存与切换**
+   - 同时支持 **书中人**（UDP `30003`、`INK_AND_KIN_DISCOVER`、`ink-and-kin://pair`）与 **Mirrai 1.x**（UDP `30002`、`MIRRAI_DISCOVER`、`mirrai://pair`）移动服务。
+   - 按服务类型与服务端地址独立隔离本地会话令牌与消息缓存，可在「设置中心 → 连接与更新」中一键切换。
+2. **内置离线双模二维码扫描器**
+   - 基于 CameraX 与 ZXing 构建，无 Google Play 服务依赖，离线可用。
+   - 支持实时相机扫码（含手电筒开关）与相册二维码识别，兼容网页配对二维码（`/api/mobile/pair/landing?code=...`）、直连唤醒链接（`ink-and-kin://pair` / `mirrai://pair`）及服务端地址二维码。
+3. **对话与陪伴工作台**
+   - 支持实时文字、语音消息、图片发送、引用回复、分段场景对白展示以及单条/多选消息删除与上下文同步。
+   - 内置「陪伴工作台」面板，支持长期记忆管理、消息上下文纳入控制与全文检索、原著资料库查询、运行链路诊断。
+   - 内置「剧本记忆中枢」，支持按剧本独立管理前情摘要、剧情线索、人物说明与已确认事实（包含未进入的剧本），不中断当前聊天。
+4. **分身大厅、沉浸剧场与数据洞察**
+   - **分身大厅**：支持统计总览、快速创建分身、素材上传蒸馏、六维画像编辑与告别信留档。
+   - **沉浸剧场与角色生活频道**：内置及自定义剧场管理、提示词草稿生成；多角色生活频道创建、导演引导批注及单拍/连续推进。
+   - **关系日记与数据洞察**：支持按角色阅读/生成日记、补齐缺失日期以及查看互动趋势统计。
+5. **设置中心与应用内更新**
+   - 支持 AI 模型供应商与多级中转站管理（兼容 OpenAI 兼容协议中转站的 `default` / `fast` / `ultrafast` 生成速度档位）、连通测速、全局对话参数、账户资料与 JSON 备份导出。
+   - 当已连接服务器提供自建安装包更新信息时，支持应用内校验大小、SHA-256、包名、版本号与签名并拉起系统安装界面。
 
-客户端按服务类型和地址保存各自的设备会话。切换时清理上一台服务器的角色和消息缓存，再从当前服务器同步。首次使用每一台服务器需要配对或登录。手机当前所在网络须能到达所选服务器。已经安装旧 Mirrai 客户端时，安卓可能会让你选择打开扫码链接的应用，可选书中人直连。
+## 连接电脑与在双端之间切换
 
-
-## 连接电脑
-
-1. 在书中人服务器上显式开启手机直连，并按「设置 → 手机直连」提供的地址连接。手机和电脑使用同一受信网络。
-2. 在手机上选择发现列表里的服务器，也可以填写设置页显示的地址。扫描设置页的 `ink-and-kin://pair` 二维码会预填地址及六位配对码，确认服务器后点按配对。也可手动输入配对码或使用服务器账号登录。
-3. 切换到另一服务器后需重新认证。测试连通只测量延迟。书中人的探测协议使用 UDP 30003、`INK_AND_KIN_DISCOVER` 请求，以及 `service: "ink-and-kin"`、`protocolVersion: 1` 响应。无法通过 Wi-Fi 互相发现时可手动输入服务端地址。
-
-受信局域网上可使用明文 HTTP，配对、账号和聊天数据通过该连接发送。跨网连接请使用经过认证的 HTTPS 地址。应用退出登录后清除本地会话与聊天缓存。设备仍可由同一用户在服务器设置中管理。
-
-应用支持文字、图片、语音、场景及实时增量消息。客户端仅在读取当前实例的 `/uploads/` 路径时为媒体请求附带登录令牌，浏览外部媒体不发送令牌。后台接收受通知权限、设备策略及 Android 前台服务时限约束。应用回到前台后可重新连接并补齐遗漏消息。服务器提供其自行构建的安装包时，客户端可以检查版本并打开同一服务器上的下载地址。
+1. 在电脑端服务器上显式开启手机直连，确保手机与服务器处于同一受信网络（跨网访问请使用有效 HTTPS 地址）。
+2. 打开 App，选择局域网自动发现的服务器、手动输入服务地址，或扫描电脑端「设置 → 手机直连」页面展示的配对二维码，核对服务器信息后完成配对或账号登录。
+3. 如需同时连接多个实例（包括在书中人与 Mirrai 1.x 服务端之间切换），在 **设置中心 → 连接与更新** 中添加新服务器或直接切换。切换服务器时会清理上一台服务器的角色与本地消息缓存，再从当前服务器同步；首次使用新服务器须重新认证。
+4. 客户端仅在读取当前已连接实例的 `/uploads/` 受保护媒体路径时附带登录令牌，退出登录后自动清除本地会话与聊天缓存。
 
 ## 从源码构建
 
-使用 JDK 17、Gradle 8.10.2、Android SDK API 35 和 Build Tools 35.0.0。先把本目录复制到非同步工作区。设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_USER_HOME` 和 `GRADLE_USER_HOME`，把 SDK、缓存、Gradle 与构建产物放在非同步目录。从副本根目录运行：
+### 构建环境要求
+
+- JDK 17
+- Gradle 8.10.2
+- Android SDK Platform 35（`compileSdk = 35`、`targetSdk = 35`、`minSdk = 26`）
+- Android SDK Build-Tools 35.0.0
+
+### 构建与测试步骤
+
+建议在非云盘同步的本地工作目录中构建，显式配置 `JAVA_HOME`、`ANDROID_HOME` 与 `GRADLE_USER_HOME`（以及可选的 `TEMP`/`TMP`），并在 `android/` 目录下执行：
 
 ```sh
-gradle assembleDebug --no-daemon
+# 运行全部 JVM 单元测试
+gradle --no-daemon :app:testDebugUnitTest
+
+# 构建 Debug APK（使用本机默认调试签名）
+gradle --no-daemon :app:assembleDebug
+
+# 构建未签名的 Release APK
+gradle --no-daemon :app:assembleRelease
 ```
 
-调试版使用本机生成的调试签名，APK 位于副本的 `app/build/outputs/apk/debug/`。执行 `gradle assembleRelease --no-daemon` 生成未签名的发行构建。正式发行由发布者使用自己的密钥单独签名。保管签名密钥、SDK 本机路径和安装包于工作区之外。
+构建产物位于 `app/build/outputs/apk/debug/` 与 `app/build/outputs/apk/release/`。
+
+### 可选发布签名配置
+
+本仓库不包含任何签名密钥或本机密钥路径。如需直接构建已签名的 Release 包，可在外部安全目录准备 JSON 配置文件（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 字段），并在构建时通过 Gradle 属性或环境变量显式传入：
+
+```sh
+# 方式一：Gradle 属性
+gradle --no-daemon :app:assembleRelease -PreleaseKeystoreConfig=/path/to/android-keystore.json
+
+# 方式二：环境变量
+ANDROID_RELEASE_KEYSTORE_CONFIG=/path/to/android-keystore.json gradle --no-daemon :app:assembleRelease
+```
+
+未提供有效配置时，默认仅对 `debug` 变体使用本地调试签名，`release` 变体保持未签名状态，请勿将密钥文件、本机路径或构建产物提交到代码仓库。

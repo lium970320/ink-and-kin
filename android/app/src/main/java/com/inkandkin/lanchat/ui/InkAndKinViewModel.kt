@@ -7,10 +7,20 @@ import androidx.lifecycle.viewModelScope
 import com.inkandkin.lanchat.BuildConfig
 import com.inkandkin.lanchat.InkAndKinApp
 import com.inkandkin.lanchat.data.AuthExpiredException
+import com.inkandkin.lanchat.data.AppUpdateDownloader
+import com.inkandkin.lanchat.data.ChatMessageReconciler
+import com.inkandkin.lanchat.data.HistoryRequestTracker
+import com.inkandkin.lanchat.data.mergeHistorySnapshot
+import com.inkandkin.lanchat.data.refreshLoadedSceneParts
+import com.inkandkin.lanchat.data.syncMessagePages
+import com.inkandkin.lanchat.data.deleteWorkbenchHistory
+import com.inkandkin.lanchat.data.SendMessageReceipt
 import com.inkandkin.lanchat.data.PairDeepLinkPayload
 import com.inkandkin.lanchat.data.SavedServer
+import com.inkandkin.lanchat.data.ScannedQrPayload
 import com.inkandkin.lanchat.data.SessionStore
 import com.inkandkin.lanchat.data.appLabel
+import com.inkandkin.lanchat.data.getLobbyOverview
 import com.inkandkin.lanchat.data.UrlResolver
 import com.inkandkin.lanchat.data.WsDownstreamEvent
 import com.inkandkin.lanchat.media.ImageCompressor
@@ -18,6 +28,8 @@ import com.inkandkin.lanchat.media.RecordedVoicePayload
 import com.inkandkin.lanchat.model.ChatMessageItem
 import com.inkandkin.lanchat.model.ConnectionState
 import com.inkandkin.lanchat.model.DiscoveredServer
+import com.inkandkin.lanchat.model.LobbyStatsDto
+import com.inkandkin.lanchat.model.MainHubTab
 import com.inkandkin.lanchat.model.MobileMessageDto
 import com.inkandkin.lanchat.model.MobileServerKind
 import com.inkandkin.lanchat.model.MobileUserDto
@@ -28,6 +40,8 @@ import com.inkandkin.lanchat.model.RetryPayload
 import com.inkandkin.lanchat.model.ScenesResponseDto
 import com.inkandkin.lanchat.model.SendStatus
 import com.inkandkin.lanchat.service.LanConnectionService
+import com.inkandkin.lanchat.ui.theme.AppThemePreset
+import com.inkandkin.lanchat.ui.theme.ThemeAppearanceMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -42,6 +56,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.time.Instant
@@ -77,11 +92,17 @@ data class InkAndKinUiState(
     val messagesByPersona: Map<Int, List<ChatMessageItem>> = emptyMap(),
     val hasMoreByPersona: Map<Int, Boolean> = emptyMap(),
     val loadingMessagesPersonaId: Int? = null,
+    val loadingMessagesPersonaIds: Set<Int> = emptySet(),
     val loadingOlderPersonaId: Int? = null,
+    val loadingOlderPersonaIds: Set<Int> = emptySet(),
+    val historyRevisionByPersona: Map<Int, Int> = emptyMap(),
+    val instantDisplayMessageIdsByPersona: Map<Int, Set<Long>> = emptyMap(),
+    val messageDeletionByPersona: Map<Int, MessageDeletionUiState> = emptyMap(),
     val typingByPersona: Map<Int, Boolean> = emptyMap(),
     val activeSceneIdByPersona: Map<Int, Int?> = emptyMap(),
     val activeSceneTitleByPersona: Map<Int, String?> = emptyMap(),
     val scenesState: ScenesResponseDto? = null,
+    val scenesByPersona: Map<Int, ScenesResponseDto> = emptyMap(),
     val isLoadingScenes: Boolean = false,
     val replyingToMessage: MobileMessageDto? = null,
     val inAppBanner: InAppBanner? = null,
@@ -89,18 +110,35 @@ data class InkAndKinUiState(
     val isSavingProactiveMode: Boolean = false,
     val keepAliveEnabled: Boolean = true,
     val autoPlayVoice: Boolean = true,
+    val themePreset: AppThemePreset = AppThemePreset.DEFAULT,
+    val themeAppearance: ThemeAppearanceMode = ThemeAppearanceMode.SYSTEM,
+    val isInForeground: Boolean = true,
     val versionInfo: MobileVersionDto? = null,
-    val isCheckingVersion: Boolean = false
+    val isCheckingVersion: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateProgress: Int = 0,
+    val updateApkPath: String? = null,
+    val updateApkVersionCode: Int? = null,
+    val pendingInstallPath: String? = null,
+    val updateError: String? = null,
+    val activeMainTab: MainHubTab = MainHubTab.LOBBY,
+    val lobbyStats: LobbyStatsDto? = null
 ) {
     val activePersona: PersonaSummaryDto?
         get() = personas.firstOrNull { it.id == activePersonaId }
+
+    fun isLoadingMessagesFor(personaId: Int): Boolean =
+        personaId in loadingMessagesPersonaIds || loadingMessagesPersonaId == personaId
+
+    fun isLoadingOlderFor(personaId: Int): Boolean =
+        personaId in loadingOlderPersonaIds || loadingOlderPersonaId == personaId
 }
 
 class InkAndKinViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app: InkAndKinApp = application as InkAndKinApp
     private val sessionStore = app.sessionStore
-    private val apiClient = app.apiClient
+    val apiClient = app.apiClient
     private val discoveryClient = app.discoveryClient
     private val realtimeHub = app.realtimeHub
     val voicePlayer = app.voicePlayerManager
@@ -108,6 +146,9 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     private val tempIdGenerator = AtomicLong(-System.currentTimeMillis())
     private val typingTimeoutJobs = HashMap<Int, Job>()
     private val historyVersions = HashMap<Int, Int>()
+    private val historyRequests = HistoryRequestTracker()
+    private val recalledIdsByPersona = HashMap<Int, MutableSet<Long>>()
+    private val syncedThroughByPersona = HashMap<Int, Long>()
     private val sessionWork = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]))
     private var coldStartAutoEntered = false
 
@@ -118,6 +159,13 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
     init {
+        // 同步前后台状态（用于后台到达消息立即静默落定，切回前台不再慢弹）
+        viewModelScope.launch {
+            app.isInForeground.collect { fg ->
+                _uiState.update { it.copy(isInForeground = fg) }
+            }
+        }
+
         // 同步实时连接状态
         viewModelScope.launch {
             realtimeHub.connectionState.collect { conn ->
@@ -197,7 +245,9 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             activeSceneIdByPersona = sceneIdMap,
             activeSceneTitleByPersona = sceneTitleMap,
             keepAliveEnabled = sessionStore.keepAliveEnabled,
-            autoPlayVoice = sessionStore.autoPlayVoice
+            autoPlayVoice = sessionStore.autoPlayVoice,
+            themePreset = AppThemePreset.fromWireKey(sessionStore.themePresetKey),
+            themeAppearance = ThemeAppearanceMode.fromWireKey(sessionStore.themeAppearanceKey)
         )
     }
 
@@ -216,21 +266,87 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun updatePairInputCode(code: String) {
-        val filtered = code.filter { it.isDigit() || it.isLetter() }.take(12)
+        val filtered = code.filter { it.isDigit() }.take(6)
         _uiState.update { it.copy(pairInputCode = filtered, pairingHint = null) }
+    }
+
+    fun selectMainTab(tab: MainHubTab) {
+        _uiState.update { it.copy(activeMainTab = tab) }
+    }
+
+    fun showToast(msg: String) {
+        emitToast(msg)
     }
 
     fun handlePairDeepLink(payload: PairDeepLinkPayload) {
         if (_uiState.value.isPairingBusy) return
         if (_uiState.value.isAuthenticated) showPairing()
+        val serverLabel = payload.kind?.appLabel ?: "局域网"
         _uiState.update {
             it.copy(
                 pairInputUrl = payload.serverUrl,
                 pairInputCode = payload.code,
                 pairInputKind = payload.kind,
                 manualPingMs = null,
-                pairingHint = "请确认这是你信任的${payload.kind.appLabel}服务器，再选择配对。"
+                pairingHint = "已识别${serverLabel}配对链接，确认后可立即绑定。"
             )
+        }
+    }
+
+    /**
+     * 处理内置相机或相册扫描出的二维码内容，支持一键自动配对或切换服务器
+     */
+    fun handleScannedQrText(rawText: String) {
+        if (_uiState.value.isPairingBusy) return
+        val parsed = UrlResolver.parseScannedQr(rawText)
+        if (parsed == null) {
+            emitToast("未识别为有效的配对二维码或局域网服务器网址")
+            return
+        }
+        when (parsed) {
+            is ScannedQrPayload.Pair -> {
+                if (_uiState.value.isAuthenticated) {
+                    showPairing()
+                }
+                _uiState.update {
+                    it.copy(
+                        pairInputUrl = parsed.serverUrl,
+                        pairInputCode = parsed.code,
+                        pairInputKind = parsed.kind,
+                        manualPingMs = null,
+                        pairingHint = "已扫码识别服务器与配对码，正在自动连接…"
+                    )
+                }
+                pairWithCode(parsed.serverUrl, parsed.code)
+            }
+
+            is ScannedQrPayload.ServerOnly -> {
+                if (_uiState.value.isAuthenticated) {
+                    switchServerAtAddress(parsed.serverUrl)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            pairInputUrl = parsed.serverUrl,
+                            pairInputKind = null,
+                            manualPingMs = null,
+                            pairingHint = "已扫码填入服务器地址，请输入 6 位配对码或账号登录"
+                        )
+                    }
+                    pingManualUrl(parsed.serverUrl)
+                }
+            }
+
+            is ScannedQrPayload.CodeOnly -> {
+                if (_uiState.value.isAuthenticated) {
+                    showPairing(nextUrl = sessionStore.baseUrl)
+                }
+                _uiState.update { it.copy(pairInputCode = parsed.code, pairingHint = null) }
+                if (UrlResolver.normalizeBaseUrl(_uiState.value.pairInputUrl).isNotBlank()) {
+                    pairWithCode(_uiState.value.pairInputUrl, parsed.code)
+                } else {
+                    emitToast("已填入配对码 ${parsed.code}，请先选择或输入服务器地址")
+                }
+            }
         }
     }
 
@@ -270,7 +386,35 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun selectDiscoveredServer(server: DiscoveredServer) = switchServerAtAddress(server.baseUrl, server.kind)
+    fun selectDiscoveredServer(server: DiscoveredServer) {
+        if (!_uiState.value.isAuthenticated) {
+            val stored = sessionStore.savedServers().firstOrNull {
+                it.baseUrl == server.baseUrl && (server.kind == null || it.kind == server.kind)
+            }
+            if (stored != null) {
+                switchServerAtAddress(stored.baseUrl, stored.kind)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        pairInputUrl = server.baseUrl,
+                        pairInputKind = server.kind,
+                        manualPingMs = server.latencyMs,
+                        pairingHint = "已选中 ${server.kind?.appLabel ?: "服务器"}，请输入配对码或账密登录。"
+                    )
+                }
+            }
+            return
+        }
+        switchServerAtAddress(server.baseUrl, server.kind)
+    }
+
+    fun requestReconnect() {
+        if (!sessionStore.isAuthenticated) return
+        apiClient.invalidateServerIdentity()
+        apiClient.evictIdleConnections()
+        realtimeHub.ensureConnected(forceReconnect = true)
+        _uiState.value.activePersonaId?.let { syncIncrementalMessages(it) }
+    }
 
     fun selectSavedServer(server: SavedServer) = switchServerAtAddress(server.baseUrl, server.kind)
 
@@ -462,9 +606,13 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
         sessionWork.coroutineContext.cancelChildren()
         typingTimeoutJobs.clear()
         historyVersions.clear()
+        historyRequests.clear()
+        recalledIdsByPersona.clear()
+        syncedThroughByPersona.clear()
         voicePlayer.stopAll()
         realtimeHub.disconnect()
         apiClient.cancelPendingRequests()
+        app.clearImageMemoryCache()
         app.clearSessionNotifications()
     }
 
@@ -487,7 +635,16 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(isLoadingPersonas = true) }
             try {
                 val list = apiClient.getPersonas()
+                val overview = apiClient.getLobbyOverview()
                 sessionStore.saveCachedPersonas(list)
+
+                // 网页端可在手机离线时切换剧场。先作废旧场景的历史和游标，再更新人物摘要。
+                list.forEach { persona ->
+                    val scenes = _uiState.value.activeSceneIdByPersona
+                    if (scenes.containsKey(persona.id) && scenes[persona.id] != persona.activeSceneId) {
+                        clearPersonaHistory(persona.id)
+                    }
+                }
 
                 _uiState.update { state ->
                     val nextSceneIds = state.activeSceneIdByPersona.toMutableMap()
@@ -514,6 +671,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         isLoadingPersonas = false,
                         personas = list,
+                        lobbyStats = overview?.stats ?: state.lobbyStats,
                         activePersonaId = targetPersonaId,
                         activeSceneIdByPersona = nextSceneIds,
                         activeSceneTitleByPersona = nextSceneTitles,
@@ -563,30 +721,31 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun loadInitialOrSyncMessages(personaId: Int) {
         if (!sessionStore.isAuthenticated) return
+        val ticket = historyRequests.start(personaId, HistoryRequestTracker.Kind.INITIAL) ?: return
         val version = historyVersions[personaId]
+        val atRequest = _uiState.value.messagesByPersona[personaId].orEmpty()
 
         sessionWork.launch {
-            _uiState.update { it.copy(loadingMessagesPersonaId = personaId) }
+            _uiState.update {
+                it.copy(
+                    loadingMessagesPersonaId = personaId,
+                    loadingMessagesPersonaIds = it.loadingMessagesPersonaIds + personaId
+                )
+            }
             try {
                 val page = apiClient.getMessages(personaId = personaId, limit = 50, scope = "current")
-                if (version != historyVersions[personaId]) return@launch
+                if (!historyRequests.isCurrent(ticket) || version != historyVersions[personaId]) return@launch
                 val sortedServer = page.messages.sortedBy { it.id }
-                sessionStore.saveCachedMessages(personaId, sortedServer)
+                syncedThroughByPersona[personaId] = sortedServer.maxOfOrNull { it.id } ?: 0L
+                val syncedIds = sortedServer.map { it.id }.filter { it > 0L }.toSet()
 
                 _uiState.update { state ->
                     val currentItems = state.messagesByPersona[personaId].orEmpty()
-                    val pendingOptimistic = if (state.activeSceneIdByPersona[personaId] == page.activeSceneId) {
-                        currentItems.filter { it.dto.id < 0L }
+                    val matchingItems = if (state.activeSceneIdByPersona[personaId] == page.activeSceneId) {
+                        currentItems
                     } else emptyList()
-                    var merged = sortedServer.map { ChatMessageItem(dto = it) }
-                    pendingOptimistic.forEach { opt ->
-                        val matched = sortedServer.any { srv ->
-                            srv.isUser && isOptimisticMatch(opt, srv)
-                        }
-                        if (!matched) {
-                            merged = merged + opt
-                        }
-                    }
+                    val merged = mergeHistorySnapshot(sortedServer, atRequest, matchingItems,
+                        page.activeSceneId, recalledIdsByPersona[personaId].orEmpty())
                     val map = state.messagesByPersona.toMutableMap()
                     map[personaId] = enrichQuotedSummaries(merged)
 
@@ -598,21 +757,30 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                     sceneIdMap[personaId] = page.activeSceneId
                     sceneTitleMap[personaId] = page.activeSceneTitle
 
+                    val instantMap = state.instantDisplayMessageIdsByPersona.toMutableMap()
+                    instantMap[personaId] = (instantMap[personaId].orEmpty() + syncedIds)
 
                     state.copy(
-                        loadingMessagesPersonaId = if (state.loadingMessagesPersonaId == personaId) null else state.loadingMessagesPersonaId,
                         messagesByPersona = map,
                         hasMoreByPersona = hasMoreMap,
                         activeSceneIdByPersona = sceneIdMap,
                         activeSceneTitleByPersona = sceneTitleMap,
+                        instantDisplayMessageIdsByPersona = instantMap
                     )
                 }
+                sessionStore.saveCachedMessages(personaId,
+                    _uiState.value.messagesByPersona[personaId].orEmpty().filter { it.id > 0 }.map { it.dto })
             } catch (e: AuthExpiredException) {
                 handleAuthExpired(e.message ?: "凭证已过期")
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiState.update {
-                    if (it.loadingMessagesPersonaId == personaId) it.copy(loadingMessagesPersonaId = null) else it
+            } finally {
+                if (historyRequests.finish(ticket)) _uiState.update { state ->
+                    val remaining = state.loadingMessagesPersonaIds - personaId
+                    state.copy(
+                        loadingMessagesPersonaIds = remaining,
+                        loadingMessagesPersonaId = if (state.loadingMessagesPersonaId == personaId) remaining.firstOrNull() else state.loadingMessagesPersonaId
+                    )
                 }
             }
         }
@@ -621,15 +789,21 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     fun loadOlderMessages(personaId: Int) {
         val state = _uiState.value
         val version = historyVersions[personaId]
-        if (state.loadingOlderPersonaId == personaId) return
+        if (state.isLoadingOlderFor(personaId)) return
         if (state.hasMoreByPersona[personaId] != true) return
         val oldestId = state.messagesByPersona[personaId]
             ?.map { it.dto.id }
             ?.filter { it > 0L }
             ?.minOrNull() ?: return
+        val ticket = historyRequests.start(personaId, HistoryRequestTracker.Kind.OLDER) ?: return
 
         sessionWork.launch {
-            _uiState.update { it.copy(loadingOlderPersonaId = personaId) }
+            _uiState.update {
+                it.copy(
+                    loadingOlderPersonaId = personaId,
+                    loadingOlderPersonaIds = it.loadingOlderPersonaIds + personaId
+                )
+            }
             try {
                 val page = apiClient.getMessages(
                     personaId = personaId,
@@ -637,13 +811,15 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                     beforeId = oldestId,
                     scope = "current"
                 )
-                if (version != historyVersions[personaId]) return@launch
+                if (!historyRequests.isCurrent(ticket) || version != historyVersions[personaId]) return@launch
                 if (page.activeSceneId != _uiState.value.activeSceneIdByPersona[personaId]) {
                     clearPersonaHistory(personaId)
                     loadInitialOrSyncMessages(personaId)
                     return@launch
                 }
-                val olderItems = page.messages.sortedBy { it.id }.map { ChatMessageItem(dto = it) }
+                val olderItems = page.messages.filter { it.id !in recalledIdsByPersona[personaId].orEmpty() }
+                    .sortedBy { it.id }.map { ChatMessageItem(dto = it) }
+                val olderIds = olderItems.map { it.dto.id }.filter { it > 0L }.toSet()
                 _uiState.update { cur ->
                     val existing = cur.messagesByPersona[personaId].orEmpty()
                     val existingIds = existing.map { it.dto.id }.toHashSet()
@@ -652,61 +828,107 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                     nextMap[personaId] = enrichQuotedSummaries(combined)
                     val nextMore = cur.hasMoreByPersona.toMutableMap()
                     nextMore[personaId] = page.hasMore
+                    val instantMap = cur.instantDisplayMessageIdsByPersona.toMutableMap()
+                    instantMap[personaId] = instantMap[personaId].orEmpty() + olderIds
                     cur.copy(
-                        loadingOlderPersonaId = null,
                         messagesByPersona = nextMap,
-                        hasMoreByPersona = nextMore
+                        hasMoreByPersona = nextMore,
+                        instantDisplayMessageIdsByPersona = instantMap
                     )
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiState.update { it.copy(loadingOlderPersonaId = null) }
+            } finally {
+                if (historyRequests.finish(ticket)) _uiState.update { cur ->
+                    val remaining = cur.loadingOlderPersonaIds - personaId
+                    cur.copy(
+                        loadingOlderPersonaIds = remaining,
+                        loadingOlderPersonaId = if (cur.loadingOlderPersonaId == personaId) remaining.firstOrNull() else cur.loadingOlderPersonaId
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncActiveChatMessages(personaId: Int) {
+        syncIncrementalMessages(personaId)
+        if (!sessionStore.isAuthenticated || historyRequests.isRunning(personaId, HistoryRequestTracker.Kind.INITIAL)) return
+        val state = _uiState.value
+        val sceneId = state.activeSceneIdByPersona[personaId] ?: return
+        val atRequest = state.messagesByPersona[personaId].orEmpty()
+        if (atRequest.none { it.id > 0 && it.dto.isAssistant && it.dto.messageType == "text" }) return
+        val ticket = historyRequests.start(personaId, HistoryRequestTracker.Kind.RECENT_SCENE_PARTS) ?: return
+        val version = historyVersions[personaId]
+
+        sessionWork.launch {
+            try {
+                val page = apiClient.getMessages(personaId = personaId, scope = "current")
+                if (!historyRequests.isCurrent(ticket) || version != historyVersions[personaId] || page.activeSceneId != sceneId) return@launch
+                val latest = _uiState.value
+                if (latest.activePersonaId != personaId || latest.activeSceneIdByPersona[personaId] != sceneId) return@launch
+                val current = latest.messagesByPersona[personaId].orEmpty()
+                val merged = refreshLoadedSceneParts(page.messages, atRequest, current, personaId, sceneId,
+                    recalledIdsByPersona[personaId].orEmpty())
+                if (merged != current) {
+                    _uiState.update { it.copy(messagesByPersona = it.messagesByPersona + (personaId to merged)) }
+                    sessionStore.saveCachedMessages(personaId, merged.filter { it.id > 0 }.map { it.dto })
+                }
+            } catch (error: AuthExpiredException) {
+                if (historyRequests.isCurrent(ticket)) handleAuthExpired(error.message ?: "凭证已过期")
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+            } finally {
+                historyRequests.finish(ticket)
             }
         }
     }
 
     private fun syncIncrementalMessages(personaId: Int) {
         if (!sessionStore.isAuthenticated) return
+        if (historyRequests.isRunning(personaId, HistoryRequestTracker.Kind.INITIAL)) return
         val version = historyVersions[personaId]
-        val latestServerId = _uiState.value.messagesByPersona[personaId]
+        val latestServerId = syncedThroughByPersona[personaId] ?: _uiState.value.messagesByPersona[personaId]
             ?.map { it.dto.id }
             ?.filter { it > 0L }
             ?.maxOrNull()
 
-        if (latestServerId == null) {
+        if (latestServerId == null || latestServerId <= 0L) {
             loadInitialOrSyncMessages(personaId)
             return
         }
+        val ticket = historyRequests.start(personaId, HistoryRequestTracker.Kind.INCREMENTAL) ?: return
 
         sessionWork.launch {
-            runCatching {
-                val page = apiClient.getMessages(
-                    personaId = personaId,
-                    limit = 50,
-                    afterId = latestServerId,
-                    scope = "current"
-                )
-                if (version != historyVersions[personaId]) return@runCatching
-                if (page.activeSceneId != _uiState.value.activeSceneIdByPersona[personaId]) {
-                    clearPersonaHistory(personaId)
-                    loadInitialOrSyncMessages(personaId)
-                    return@runCatching
-                }
-                if (page.messages.isNotEmpty()) {
-                    page.messages.sortedBy { it.id }.forEach { msg ->
-                        mergeServerMessage(personaId, msg, fromRealtime = false)
+            try {
+                syncMessagePages(latestServerId,
+                    load = { cursor -> apiClient.getMessages(personaId = personaId, limit = 50, afterId = cursor, scope = "current") },
+                    accept = { page ->
+                    if (!historyRequests.isCurrent(ticket) || version != historyVersions[personaId] ||
+                        historyRequests.isRunning(personaId, HistoryRequestTracker.Kind.INITIAL)) return@syncMessagePages false
+                    if (page.activeSceneId != _uiState.value.activeSceneIdByPersona[personaId]) {
+                        clearPersonaHistory(personaId)
+                        loadInitialOrSyncMessages(personaId)
+                        return@syncMessagePages false
                     }
+                    page.messages.sortedBy { it.id }.forEach { msg ->
+                        mergeServerMessage(personaId, msg, fromRealtime = false, persistCache = false)
+                    }
+                    if (page.messages.isNotEmpty()) sessionStore.saveCachedMessages(personaId,
+                        _uiState.value.messagesByPersona[personaId].orEmpty().filter { it.id > 0 }.map { it.dto })
+                    page.messages.maxOfOrNull { it.id }?.let { syncedThroughByPersona[personaId] = it }
+                    _uiState.update { state -> state.copy(
+                        activeSceneTitleByPersona = state.activeSceneTitleByPersona + (personaId to page.activeSceneTitle)) }
+                    true
+                })
+            } catch (error: AuthExpiredException) {
+                if (historyRequests.isCurrent(ticket)) handleAuthExpired(error.message ?: "凭证已过期")
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (historyRequests.isCurrent(ticket) && _uiState.value.activePersonaId == personaId) {
+                    emitToast("消息同步未完成，请重新连接后重试。")
                 }
-                _uiState.update { state ->
-                    val sceneIdMap = state.activeSceneIdByPersona.toMutableMap()
-                    val sceneTitleMap = state.activeSceneTitleByPersona.toMutableMap()
-                    sceneIdMap[personaId] = page.activeSceneId
-                    sceneTitleMap[personaId] = page.activeSceneTitle
-                    state.copy(
-                        activeSceneIdByPersona = sceneIdMap,
-                        activeSceneTitleByPersona = sceneTitleMap
-                    )
-                }
+            } finally {
+                historyRequests.finish(ticket)
             }
         }
     }
@@ -717,6 +939,78 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setReplyTarget(message: MobileMessageDto?) {
         _uiState.update { it.copy(replyingToMessage = message) }
+    }
+
+    fun deleteChatMessages(personaId: Int, sceneId: Int?, messageIds: List<Long>) {
+        val state = _uiState.value
+        if (!state.isAuthenticated || state.messageDeletionByPersona[personaId]?.isDeleting == true) return
+        val ids = messageIds.toSet()
+        val plan = chatDeletePlan(state.messagesByPersona[personaId].orEmpty(), ids, personaId, sceneId)
+        if (state.activePersonaId != personaId ||
+            state.activeSceneIdByPersona[personaId] != sceneId || ids.isEmpty() ||
+            ids.size > MAX_CHAT_DELETE_MESSAGES || plan.messageIds.toSet() != ids) {
+            emitToast("当前对话或所选消息已变化，请重新选择。")
+            return
+        }
+        val activation = state.sessionActivation
+        val operation = MessageDeletionUiState(sceneId, ids)
+        _uiState.update { it.copy(messageDeletionByPersona = it.messageDeletionByPersona + (personaId to operation)) }
+        // 生命周期属于当前登录会话，离开聊天页不丢弃已经发出的删除回执。
+        sessionWork.launch {
+            try {
+                val receipt = apiClient.deleteWorkbenchHistory(personaId, sceneId,
+                    plan.messageIds.map(Long::toInt), clearAll = false,
+                    deleteLinkedMemories = false, resetRuntimeCaches = true)
+                if (_uiState.value.sessionActivation != activation) return@launch
+                if (receipt.deletedMessages !in 0..ids.size) throw IOException("删除回执异常，请刷新核对后再试。")
+                // 零条也可能是其他端已经删除；成功回执后这些编号都不应再留在本机。
+                removeMessagesLocally(personaId, ids)
+                _uiState.update { it.copy(messageDeletionByPersona = it.messageDeletionByPersona - personaId) }
+                emitToast(if (receipt.deletedMessages == 0) "所选消息已不存在，已同步本机记录。"
+                    else "已删除 ${receipt.deletedMessages} 条消息。")
+            } catch (error: AuthExpiredException) {
+                if (_uiState.value.sessionActivation == activation) handleAuthExpired(error.message ?: "凭证已过期")
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (_uiState.value.sessionActivation == activation) _uiState.update {
+                    it.copy(messageDeletionByPersona = it.messageDeletionByPersona +
+                        (personaId to operation.copy(isDeleting = false,
+                            error = "删除未确认：${error.message ?: "连接失败"}。请刷新核对后再试。")))
+                }
+            } finally {
+                if (_uiState.value.sessionActivation == activation) _uiState.update {
+                    if (it.messageDeletionByPersona[personaId] === operation)
+                        it.copy(messageDeletionByPersona = it.messageDeletionByPersona - personaId) else it
+                }
+            }
+        }
+    }
+
+    private fun removeMessagesLocally(personaId: Int, ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        recalledIdsByPersona.getOrPut(personaId) { mutableSetOf() }.addAll(ids)
+        voicePlayer.stopIfPlaying(ids)
+        val cached = sessionStore.loadCachedMessages(personaId).map { ChatMessageItem(it) }
+        _uiState.update { state ->
+            val before = state.messagesByPersona[personaId] ?: cached
+            val after = removeDeletedChatMessages(before, ids)
+            val last = after.lastOrNull { it.id > 0L }?.dto
+            val previewDeleted = before.lastOrNull()?.id in ids
+            state.copy(
+                messagesByPersona = state.messagesByPersona + (personaId to after),
+                instantDisplayMessageIdsByPersona = state.instantDisplayMessageIdsByPersona +
+                    (personaId to (state.instantDisplayMessageIdsByPersona[personaId].orEmpty() - ids)),
+                replyingToMessage = state.replyingToMessage?.takeUnless { it.personaId == personaId && it.id in ids },
+                inAppBanner = state.inAppBanner?.takeUnless { it.personaId == personaId },
+                personas = if (!previewDeleted) state.personas else state.personas.map {
+                    if (it.id == personaId) it.copy(lastMessagePreview = last?.let(::formatMessagePreview),
+                        lastMessageAt = last?.createdAt) else it
+                }
+            )
+        }
+        sessionStore.saveCachedMessages(personaId, _uiState.value.messagesByPersona[personaId].orEmpty()
+            .filter { it.id > 0L }.map { it.dto })
+        sessionStore.saveCachedPersonas(_uiState.value.personas)
     }
 
     fun stopAssistantTurn(personaId: Int) {
@@ -747,6 +1041,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             content = text,
             messageType = "text",
             channel = "mobile",
+            sceneId = _uiState.value.activeSceneIdByPersona[personaId],
             mode = if (_uiState.value.activeSceneIdByPersona[personaId] != null) "scene" else "daily",
             createdAt = Instant.now().toString(),
             clientMsgId = clientMsgId,
@@ -780,13 +1075,20 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     private fun sendTurn(
         personaId: Int,
         tempId: Long,
-        send: suspend () -> List<MobileMessageDto>
+        send: suspend () -> SendMessageReceipt
     ) {
         val version = historyVersions[personaId]
         sessionWork.launch {
             try {
-                val messages = send()
+                val receipt = send()
                 if (version != historyVersions[personaId]) return@launch
+                _uiState.update { state ->
+                    val current = state.messagesByPersona[personaId].orEmpty()
+                    state.copy(messagesByPersona = state.messagesByPersona + (personaId to
+                        enrichQuotedSummaries(ChatMessageReconciler.acknowledge(current, tempId,
+                            receipt.turnId, receipt.userMessageId, receipt.mediaUrl))))
+                }
+                val messages = receipt.messages
                 if (messages.isEmpty()) {
                     markOptimisticSentOrSync(personaId, tempId)
                 } else {
@@ -816,7 +1118,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendRecordedVoice(personaId: Int, recorded: RecordedVoicePayload) {
         val tempId = tempIdGenerator.decrementAndGet()
         val clientMsgId = UUID.randomUUID().toString()
-        val reply = takeReplyTarget()
+        val reply = takeReplyTarget(personaId)
         val optimistic = MobileMessageDto(
             id = tempId,
             personaId = personaId,
@@ -825,6 +1127,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             messageType = "voice",
             mediaDuration = recorded.durationSeconds,
             channel = "mobile",
+            sceneId = _uiState.value.activeSceneIdByPersona[personaId],
             mode = if (_uiState.value.activeSceneIdByPersona[personaId] != null) "scene" else "daily",
             createdAt = Instant.now().toString(),
             clientMsgId = clientMsgId,
@@ -841,8 +1144,8 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
         executeSendVoice(personaId, tempId, payload)
     }
 
-    private fun takeReplyTarget(): MobileMessageDto? {
-        val reply = _uiState.value.replyingToMessage?.takeIf { it.id > 0L }
+    private fun takeReplyTarget(personaId: Int): MobileMessageDto? {
+        val reply = _uiState.value.replyingToMessage?.takeIf { it.id > 0L && it.personaId == personaId }
         _uiState.update { it.copy(replyingToMessage = null) }
         return reply
     }
@@ -857,16 +1160,24 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
      * 从相册选图压缩至 <=1600px JPEG Base64 并上传
      */
     fun sendPickedImage(personaId: Int, imageUri: Uri, caption: String? = null) {
+        val startVersion = historyVersions[personaId]
+        val startSceneId = _uiState.value.activeSceneIdByPersona[personaId]
         sessionWork.launch {
             val compressedResult = ImageCompressor.compressUriToJpegBase64(app, imageUri)
             val compressed = compressedResult.getOrElse { err ->
                 emitToast(err.message ?: "图片处理失败")
                 return@launch
             }
+            if (startVersion != historyVersions[personaId] ||
+                startSceneId != _uiState.value.activeSceneIdByPersona[personaId]
+            ) {
+                emitToast("对话场景已切换，请重新选择图片发送")
+                return@launch
+            }
 
             val tempId = tempIdGenerator.decrementAndGet()
             val clientMsgId = UUID.randomUUID().toString()
-            val reply = takeReplyTarget()
+            val reply = takeReplyTarget(personaId)
             val optimistic = MobileMessageDto(
                 id = tempId,
                 personaId = personaId,
@@ -875,6 +1186,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                 messageType = "image",
                 mediaUrl = compressed.localCacheUri,
                 channel = "mobile",
+                sceneId = _uiState.value.activeSceneIdByPersona[personaId],
                 mode = if (_uiState.value.activeSceneIdByPersona[personaId] != null) "scene" else "daily",
                 createdAt = Instant.now().toString(),
                 clientMsgId = clientMsgId,
@@ -902,7 +1214,20 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun retryFailedMessage(personaId: Int, item: ChatMessageItem) {
         val payload = item.retryPayload ?: return
-        updateOptimisticStatus(personaId, item.id, SendStatus.SENDING)
+        _uiState.update { state ->
+            val current = state.messagesByPersona[personaId] ?: return@update state
+            val maxServerId = current.filter { it.id > 0L }.maxOfOrNull { it.id } ?: 0L
+            val updated = current.map { existing ->
+                if (existing.dto.id == item.id) {
+                    existing.copy(
+                        sendStatus = SendStatus.SENDING,
+                        createdLocalEpochMs = System.currentTimeMillis(),
+                        anchorServerId = if (existing.anchorServerId > 0L) existing.anchorServerId else maxServerId
+                    )
+                } else existing
+            }
+            state.copy(messagesByPersona = state.messagesByPersona + (personaId to updated))
+        }
         when (payload) {
             is RetryPayload.Text -> executeSendText(personaId, item.id, payload.text, payload.clientMsgId, payload.replyToMessageId)
             is RetryPayload.Voice -> executeSendVoice(personaId, item.id, payload)
@@ -928,6 +1253,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         isLoadingScenes = false,
                         scenesState = resp,
+                        scenesByPersona = state.scenesByPersona + (personaId to resp),
                         activeSceneIdByPersona = sId,
                         activeSceneTitleByPersona = sTitle,
                     )
@@ -936,6 +1262,44 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                 if (e is CancellationException) throw e
                 _uiState.update { it.copy(isLoadingScenes = false) }
                 emitToast(e.message ?: "加载剧场列表失败")
+            }
+        }
+    }
+
+    /**
+     * 从剧场列表串行切入场景对话，防止先打开旧场景缓存再闪清空重绘的竞态
+     */
+    fun enterSceneChat(personaId: Int, sceneId: Int?, sceneTitle: String?) {
+        sessionWork.launch {
+            try {
+                val currentSceneId = _uiState.value.activeSceneIdByPersona[personaId]
+                if (currentSceneId != sceneId) {
+                    apiClient.updateScene(personaId, sceneId)
+                    clearPersonaHistory(personaId)
+                }
+                _uiState.update { state ->
+                    val sId = state.activeSceneIdByPersona.toMutableMap().apply { put(personaId, sceneId) }
+                    val sTitle = state.activeSceneTitleByPersona.toMutableMap().apply { put(personaId, sceneTitle) }
+                    val updatedPersonas = state.personas.map { p ->
+                        if (p.id == personaId) {
+                            p.copy(activeSceneId = sceneId, activeSceneTitle = sceneTitle)
+                        } else p
+                    }
+                    val updatedScenesByPersona = state.scenesByPersona[personaId]?.let { prev ->
+                        state.scenesByPersona + (personaId to prev.copy(activeSceneId = sceneId))
+                    } ?: state.scenesByPersona
+                    state.copy(
+                        personas = updatedPersonas,
+                        activeSceneIdByPersona = sId,
+                        activeSceneTitleByPersona = sTitle,
+                        scenesState = state.scenesState?.copy(activeSceneId = sceneId),
+                        scenesByPersona = updatedScenesByPersona
+                    )
+                }
+                openPersonaChat(personaId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                emitToast(e.message ?: "进入场景失败，请重试")
             }
         }
     }
@@ -956,13 +1320,17 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
                             )
                         } else p
                     }
+                    val updatedScenesByPersona = state.scenesByPersona[personaId]?.let { prev ->
+                        state.scenesByPersona + (personaId to prev.copy(activeSceneId = sceneId))
+                    } ?: state.scenesByPersona
                     state.copy(
                         personas = updatedPersonas,
                         activeSceneIdByPersona = sId,
                         activeSceneTitleByPersona = sTitle,
                         scenesState = state.scenesState?.copy(
                             activeSceneId = sceneId,
-                        )
+                        ),
+                        scenesByPersona = updatedScenesByPersona
                     )
                 }
                 val hint = when {
@@ -998,14 +1366,23 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun clearPersonaHistory(personaId: Int) {
         if (_uiState.value.activePersonaId == personaId) voicePlayer.stopAll()
-        historyVersions[personaId] = (historyVersions[personaId] ?: 0) + 1
+        val nextRev = (historyVersions[personaId] ?: 0) + 1
+        historyVersions[personaId] = nextRev
+        historyRequests.invalidate(personaId)
+        syncedThroughByPersona.remove(personaId)
         sessionStore.saveCachedMessages(personaId, emptyList())
         _uiState.update { state ->
+            val remLoading = state.loadingMessagesPersonaIds - personaId
+            val remOlder = state.loadingOlderPersonaIds - personaId
             state.copy(
                 messagesByPersona = state.messagesByPersona - personaId,
                 hasMoreByPersona = state.hasMoreByPersona - personaId,
-                loadingMessagesPersonaId = state.loadingMessagesPersonaId?.takeUnless { it == personaId },
-                loadingOlderPersonaId = state.loadingOlderPersonaId?.takeUnless { it == personaId },
+                instantDisplayMessageIdsByPersona = state.instantDisplayMessageIdsByPersona - personaId,
+                historyRevisionByPersona = state.historyRevisionByPersona + (personaId to nextRev),
+                loadingMessagesPersonaIds = remLoading,
+                loadingMessagesPersonaId = if (state.loadingMessagesPersonaId == personaId) remLoading.firstOrNull() else state.loadingMessagesPersonaId,
+                loadingOlderPersonaIds = remOlder,
+                loadingOlderPersonaId = if (state.loadingOlderPersonaId == personaId) remOlder.firstOrNull() else state.loadingOlderPersonaId,
                 replyingToMessage = state.replyingToMessage?.takeUnless { it.personaId == personaId }
             )
         }
@@ -1062,17 +1439,94 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun setThemePreset(preset: AppThemePreset) {
+        sessionStore.themePresetKey = preset.wireKey
+        _uiState.update { it.copy(themePreset = preset) }
+    }
+
+    fun setThemeAppearance(mode: ThemeAppearanceMode) {
+        sessionStore.themeAppearanceKey = mode.wireKey
+        _uiState.update { it.copy(themeAppearance = mode) }
+    }
+
+    fun downloadAndInstallUpdate() {
+        if (_uiState.value.isDownloadingUpdate) return
+        val cachedApk = _uiState.value.updateApkPath
+        val cachedCode = _uiState.value.updateApkVersionCode
+        val latestKnownCode = _uiState.value.versionInfo?.versionCode ?: 0
+        if (!cachedApk.isNullOrBlank() && File(cachedApk).isFile &&
+            (cachedCode == null || latestKnownCode <= cachedCode)
+        ) {
+            _uiState.update { state -> state.copy(pendingInstallPath = cachedApk, updateError = null) }
+            return
+        }
+        val session = sessionStore.snapshot() ?: return
+        _uiState.update {
+            it.copy(
+                isDownloadingUpdate = true,
+                updateProgress = 0,
+                updateApkPath = null,
+                updateApkVersionCode = null,
+                updateError = null
+            )
+        }
+        sessionWork.launch {
+            try {
+                val version = apiClient.getVersion(session.kind)
+                if (!sessionStore.isCurrent(session)) return@launch
+                _uiState.update { it.copy(versionInfo = version) }
+                if (!version.available) throw IOException("当前服务器尚未提供安装包。")
+                if (version.versionCode <= BuildConfig.VERSION_CODE) {
+                    emitToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    return@launch
+                }
+                val apk = AppUpdateDownloader(app, apiClient.okHttpClient).download(session.baseUrl, version,
+                    { sessionStore.isCurrent(session) }, { percent ->
+                        if (sessionStore.isCurrent(session)) _uiState.update { it.copy(updateProgress = percent) }
+                    })
+                if (!sessionStore.isCurrent(session)) return@launch
+                _uiState.update {
+                    it.copy(
+                        updateApkPath = apk.absolutePath,
+                        updateApkVersionCode = version.versionCode,
+                        pendingInstallPath = apk.absolutePath
+                    )
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (sessionStore.isCurrent(session)) _uiState.update { it.copy(updateError = error.message ?: "下载更新失败，请重试。") }
+            } finally {
+                if (sessionStore.isCurrent(session)) _uiState.update { it.copy(isDownloadingUpdate = false) }
+            }
+        }
+    }
+
+    fun consumeInstallRequest() { _uiState.update { it.copy(pendingInstallPath = null) } }
+
+    fun reportInstallError(message: String) {
+        _uiState.update { state ->
+            val stillExists = state.updateApkPath?.let { File(it).isFile } == true
+            state.copy(
+                pendingInstallPath = null,
+                updateApkPath = if (stillExists) state.updateApkPath else null,
+                updateApkVersionCode = if (stillExists) state.updateApkVersionCode else null,
+                updateError = message
+            )
+        }
+    }
+
     fun checkAppVersion(showUpToDateToast: Boolean = true) {
         val session = sessionStore.snapshot() ?: return
-        if (_uiState.value.isCheckingVersion || session.kind != MobileServerKind.INK_AND_KIN) return
+        if (_uiState.value.isCheckingVersion) return
         sessionWork.launch {
             _uiState.update { it.copy(isCheckingVersion = true) }
             try {
                 val ver = apiClient.getVersion(session.kind)
+                if (!sessionStore.isCurrent(session)) return@launch
                 _uiState.update { it.copy(isCheckingVersion = false, versionInfo = ver) }
                 if (!ver.available && showUpToDateToast) {
                     emitToast("当前服务器尚未提供 Android 安装包。")
-                } else if (ver.available && ver.versionCode > BuildConfig.VERSION_CODE) {
+                } else if (showUpToDateToast && ver.available && ver.versionCode > BuildConfig.VERSION_CODE) {
                     emitToast("发现新版本 v${ver.versionName}，可点击立即下载更新")
                 } else if (showUpToDateToast) {
                     emitToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
@@ -1093,8 +1547,26 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
             WsDownstreamEvent.ReconnectedSyncNeeded -> {
                 refreshPersonas(allowAutoEnter = false)
+                val activeId = _uiState.value.activePersonaId
+                activeId?.let { syncActiveChatMessages(it) }
                 val loadedIds = _uiState.value.messagesByPersona.keys.toList()
-                loadedIds.forEach { pid -> loadInitialOrSyncMessages(pid) }
+                loadedIds.filter { it != activeId }.forEach { pid ->
+                    val existing = _uiState.value.messagesByPersona[pid].orEmpty()
+                    if (existing.any { it.id > 0L }) {
+                        syncIncrementalMessages(pid)
+                    } else {
+                        loadInitialOrSyncMessages(pid)
+                    }
+                }
+            }
+
+            WsDownstreamEvent.ForegroundSyncNeeded -> {
+                val activeId = _uiState.value.activePersonaId
+                if (activeId != null) {
+                    syncActiveChatMessages(activeId)
+                } else {
+                    refreshPersonas(allowAutoEnter = false)
+                }
             }
 
             is WsDownstreamEvent.Typing -> {
@@ -1102,11 +1574,17 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             is WsDownstreamEvent.Bubble -> {
-                mergeServerMessage(event.personaId, event.message, fromRealtime = true)
+                val liveInCurrentChat = app.isInForeground.value && _uiState.value.activePersonaId == event.personaId
+                mergeServerMessage(
+                    personaId = event.personaId,
+                    incoming = event.message.copy(turnId = event.message.turnId ?: event.turnId),
+                    fromRealtime = liveInCurrentChat
+                )
             }
 
             is WsDownstreamEvent.Proactive -> {
-                mergeServerMessage(event.personaId, event.message, fromRealtime = true)
+                val liveInCurrentChat = app.isInForeground.value && _uiState.value.activePersonaId == event.personaId
+                mergeServerMessage(event.personaId, event.message, fromRealtime = liveInCurrentChat)
                 if (app.isInForeground.value && _uiState.value.activePersonaId != event.personaId) {
                     val pName = _uiState.value.personas.firstOrNull { it.id == event.personaId }?.name ?: "角色"
                     _uiState.update {
@@ -1122,16 +1600,7 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             is WsDownstreamEvent.Recall -> {
-                val removeSet = event.messageIds.toHashSet()
-                voicePlayer.stopIfPlaying(removeSet)
-                _uiState.update { state ->
-                    val current = state.messagesByPersona[event.personaId] ?: return@update state
-                    val filtered = current.filterNot { it.dto.id in removeSet }
-                    sessionStore.saveCachedMessages(event.personaId, filtered.map { it.dto })
-                    val nextMap = state.messagesByPersona.toMutableMap()
-                    nextMap[event.personaId] = filtered
-                    state.copy(messagesByPersona = nextMap)
-                }
+                removeMessagesLocally(event.personaId, event.messageIds.toSet())
             }
 
             is WsDownstreamEvent.SceneState -> {
@@ -1188,8 +1657,10 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     private fun appendOptimisticItem(personaId: Int, item: ChatMessageItem) {
         _uiState.update { state ->
             val current = state.messagesByPersona[personaId].orEmpty()
+            val maxServerId = current.filter { it.id > 0L }.maxOfOrNull { it.id } ?: 0L
+            val anchored = if (item.anchorServerId > 0L) item else item.copy(anchorServerId = maxServerId)
             val nextMap = state.messagesByPersona.toMutableMap()
-            nextMap[personaId] = enrichQuotedSummaries(current + item)
+            nextMap[personaId] = enrichQuotedSummaries(current + anchored)
             state.copy(messagesByPersona = nextMap)
         }
     }
@@ -1197,10 +1668,15 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
     private fun markOptimisticSentOrSync(personaId: Int, tempId: Long) {
         sessionWork.launch {
             delay(450L)
-            val stillOptimistic = _uiState.value.messagesByPersona[personaId]
-                ?.any { it.dto.id == tempId } == true
-            if (stillOptimistic) {
+            if (_uiState.value.messagesByPersona[personaId]?.any { it.dto.id == tempId } == true) {
                 updateOptimisticStatus(personaId, tempId, SendStatus.SENT)
+            }
+            // 若 WS 抖动丢了推送，在服务端防抖窗口之后温和补拉一次确认转正
+            for (waitMs in listOf(3_200L, 6_000L)) {
+                delay(waitMs)
+                val stillOptimistic = _uiState.value.messagesByPersona[personaId]
+                    ?.any { it.dto.id == tempId } == true
+                if (!stillOptimistic) break
                 syncIncrementalMessages(personaId)
             }
         }
@@ -1226,73 +1702,45 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
      * 三级无重影去重合并引擎：
      * 1. 正数 ID 严格去重原地更新
      * 2. 用户消息自动匹配对应的负数临时乐观项（clientMsgId / 显式 tempId / 同类型同内容最近待确认项）并原地转正
-     * 3. 排序保持严格单调（正数 ID 升序在前，未转正负数乐观项按发送时间排末尾）
+     * 3. 真实消息保持 ID 顺序；未确认消息按原发送时间插入，不强制堆到列表底部
      */
     private fun mergeServerMessage(
         personaId: Int,
         incoming: MobileMessageDto,
         fromRealtime: Boolean,
-        explicitTempId: Long? = null
+        explicitTempId: Long? = null,
+        persistCache: Boolean = true
     ) {
         val activeScene = _uiState.value.activeSceneIdByPersona[personaId]
         val expectedMode = if (activeScene == null) "daily" else "scene"
-        if (incoming.id <= 0L || incoming.sceneId != activeScene || incoming.mode != expectedMode) return
+        if (incoming.id <= 0L || incoming.sceneId != activeScene || incoming.mode != expectedMode ||
+            incoming.id in recalledIdsByPersona[personaId].orEmpty()) return
 
         var isBrandNewAssistantVoice = false
+        var cacheSnapshot: List<MobileMessageDto>? = null
 
         _uiState.update { state ->
-            val list = state.messagesByPersona[personaId].orEmpty().toMutableList()
-            val existingPositiveIdx = list.indexOfFirst { it.dto.id == incoming.id }
-
-            if (existingPositiveIdx >= 0) {
-                // 已存在相同真实服务端 ID：原地更新，同时若还有残留 explicitTempId 一并清理
-                val prev = list[existingPositiveIdx]
-                list[existingPositiveIdx] = prev.copy(
-                    dto = incoming,
-                    sendStatus = SendStatus.SENT
-                )
-                if (explicitTempId != null) {
-                    list.removeAll { it.dto.id == explicitTempId }
-                }
-            } else {
-                // 查找是否可合并本地乐观气泡
-                val optimisticIdx = if (incoming.isUser) {
-                    findMatchingOptimisticIndex(list, incoming, explicitTempId)
-                } else {
-                    -1
-                }
-
-                if (optimisticIdx >= 0) {
-                    val oldOpt = list[optimisticIdx]
-                    list[optimisticIdx] = ChatMessageItem(
-                        dto = incoming,
-                        sendStatus = SendStatus.SENT,
-                        localPreviewUri = if (incoming.mediaUrl.isNullOrBlank()) oldOpt.localPreviewUri else null,
-                        quotedSummary = oldOpt.quotedSummary
-                    )
-                } else {
-                    if (fromRealtime && incoming.isAssistant && incoming.isVoice) {
-                        isBrandNewAssistantVoice = true
-                    }
-                    list.add(ChatMessageItem(dto = incoming, sendStatus = SendStatus.SENT))
-                }
-            }
-
-            val positives = list.filter { it.dto.id > 0L }
-                .distinctBy { it.dto.id }
-                .sortedBy { it.dto.id }
-            val negatives = list.filter { it.dto.id < 0L }
-                .sortedBy { it.createdLocalEpochMs }
-
-            val finalItems = enrichQuotedSummaries(positives + negatives)
-            sessionStore.saveCachedMessages(personaId, positives.map { it.dto })
+            val current = state.messagesByPersona[personaId].orEmpty()
+            isBrandNewAssistantVoice = fromRealtime && incoming.isAssistant && incoming.isVoice &&
+                current.none { it.id == incoming.id }
+            val finalItems = enrichQuotedSummaries(ChatMessageReconciler.merge(current, incoming, explicitTempId))
+            cacheSnapshot = finalItems.filter { it.id > 0 }.map { it.dto }
 
             val nextMap = state.messagesByPersona.toMutableMap()
             nextMap[personaId] = finalItems
 
+            // 后台到达、切回前台补拉或非当前会话的消息立即标记为直出，不再在切回前台后慢慢弹出
+            val instantMap = if (!fromRealtime) {
+                val m = state.instantDisplayMessageIdsByPersona.toMutableMap()
+                m[personaId] = m[personaId].orEmpty() + incoming.id
+                m
+            } else {
+                state.instantDisplayMessageIdsByPersona
+            }
+
             val preview = formatMessagePreview(incoming)
             val updatedPersonas = state.personas.map { p ->
-                if (p.id == personaId) {
+                if (p.id == personaId && incoming.id >= (current.maxOfOrNull { it.id } ?: 0L)) {
                     p.copy(
                         lastMessagePreview = preview,
                         lastMessageAt = incoming.createdAt.ifBlank { p.lastMessageAt },
@@ -1303,9 +1751,11 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
 
             state.copy(
                 messagesByPersona = nextMap,
+                instantDisplayMessageIdsByPersona = instantMap,
                 personas = updatedPersonas
             )
         }
+        if (persistCache) cacheSnapshot?.let { sessionStore.saveCachedMessages(personaId, it) }
 
         // 若前台当前正在该角色对话页且开启了“自动播放角色语音回复”，自动排队播放新收到的助手语音
         if (isBrandNewAssistantVoice &&
@@ -1321,44 +1771,13 @@ class InkAndKinViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun findMatchingOptimisticIndex(
-        items: List<ChatMessageItem>,
-        incoming: MobileMessageDto,
-        explicitTempId: Long?
-    ): Int {
-        if (explicitTempId != null) {
-            val idx = items.indexOfFirst { it.dto.id == explicitTempId }
-            if (idx >= 0) return idx
-        }
-        if (!incoming.clientMsgId.isNullOrBlank()) {
-            val idx = items.indexOfFirst { it.dto.id < 0L && it.dto.clientMsgId == incoming.clientMsgId }
-            if (idx >= 0) return idx
-        }
-        return items.indexOfFirst { it.dto.id < 0L && isOptimisticMatch(it, incoming) }
-    }
-
-    private fun isOptimisticMatch(opt: ChatMessageItem, serverMsg: MobileMessageDto): Boolean {
-        if (!serverMsg.isUser || opt.dto.id >= 0L) return false
-        val ageMs = System.currentTimeMillis() - opt.createdLocalEpochMs
-        if (ageMs > 120_000L) return false
-        if (!opt.dto.clientMsgId.isNullOrBlank() && opt.dto.clientMsgId == serverMsg.clientMsgId) {
-            return true
-        }
-        if (!opt.dto.messageType.equals(serverMsg.messageType, ignoreCase = true)) {
-            return false
-        }
-        return when (opt.dto.messageType.lowercase()) {
-            "text" -> opt.dto.content.trim() == serverMsg.content.trim()
-            "voice", "image" -> true
-            else -> opt.dto.content.trim() == serverMsg.content.trim()
-        }
-    }
-
     private fun enrichQuotedSummaries(items: List<ChatMessageItem>): List<ChatMessageItem> {
         val byId = items.filter { it.dto.id > 0L }.associateBy { it.dto.id }
         return items.map { item ->
             val replyId = item.dto.replyToMessageId
-            if (replyId != null && replyId > 0L && item.quotedSummary.isNullOrBlank()) {
+            if (replyId in recalledIdsByPersona[item.dto.personaId].orEmpty()) {
+                removeDeletedChatMessages(listOf(item), setOfNotNull(replyId)).single()
+            } else if (replyId != null && replyId > 0L && item.quotedSummary.isNullOrBlank()) {
                 val target = byId[replyId]?.dto
                 if (target != null) {
                     item.copy(quotedSummary = buildQuoteSummary(target))

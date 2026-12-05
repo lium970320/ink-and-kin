@@ -8,9 +8,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,11 +26,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -38,7 +36,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,13 +56,16 @@ import com.inkandkin.lanchat.model.DiscoveredServer
 import com.inkandkin.lanchat.model.MobileServerKind
 import com.inkandkin.lanchat.model.ProactiveTargetMode
 import com.inkandkin.lanchat.ui.InkAndKinUiState
+import com.inkandkin.lanchat.ui.theme.AppThemePreset
 import com.inkandkin.lanchat.ui.theme.LocalInkAndKinPalette
+import com.inkandkin.lanchat.ui.theme.ThemeAppearanceMode
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsBottomSheet(
     state: InkAndKinUiState,
     onDismiss: () -> Unit,
+    onSelectThemePreset: (AppThemePreset) -> Unit = {},
+    onSelectThemeAppearance: (ThemeAppearanceMode) -> Unit = {},
     onSelectProactiveMode: (ProactiveTargetMode) -> Unit,
     onScanLan: () -> Unit,
     onSelectServer: (DiscoveredServer) -> Unit,
@@ -74,17 +74,17 @@ fun SettingsBottomSheet(
     onApplyManualUrl: (String) -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
     onToggleAutoPlayVoice: (Boolean) -> Unit,
-    onCheckVersion: () -> Unit,
+    onCheckVersion: (Boolean) -> Unit,
+    onDownloadUpdate: () -> Unit,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
     val palette = LocalInkAndKinPalette.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editingUrl by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var confirmLogout by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        onCheckVersion()
+        onCheckVersion(false)
     }
 
     if (confirmLogout) {
@@ -111,36 +111,25 @@ fun SettingsBottomSheet(
         )
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.pageBg
+    StablePanel(
+        title = "连接与通知设置",
+        subtitle = "已登录：${state.user?.displayName ?: "书中人用户"} · ${state.baseUrl}",
+        onDismiss = onDismiss
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "连接与通知设置",
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                    Text(
-                        text = "已登录：${state.user?.displayName ?: "书中人用户"} · ${state.baseUrl}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.subtleText
-                    )
-                }
-            }
+            // 0. 配色主题与明暗外观（聊天内随时一键换肤）
+            ThemePickerCard(
+                currentPreset = state.themePreset,
+                currentAppearance = state.themeAppearance,
+                onSelectPreset = onSelectThemePreset,
+                onSelectAppearance = onSelectThemeAppearance
+            )
 
             // 1. 主动消息投递策略
             Surface(
@@ -353,8 +342,8 @@ fun SettingsBottomSheet(
                 }
             }
 
-            // 书中人服务器提供同一应用的安装包。
-            if (state.serverKind == MobileServerKind.INK_AND_KIN) Surface(
+            // 书中人与 Mirrai 服务器均提供统一应用的安装包更新检测。
+            Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = palette.cardBg,
                 border = BorderStroke(0.8.dp, palette.cardBorder),
@@ -389,7 +378,7 @@ fun SettingsBottomSheet(
                             )
                         }
 
-                        TextButton(onClick = onCheckVersion, enabled = !state.isCheckingVersion) {
+                        TextButton(onClick = { onCheckVersion(true) }, enabled = !state.isCheckingVersion) {
                             Icon(
                                 imageVector = Icons.Outlined.SystemUpdate,
                                 contentDescription = null,
@@ -400,39 +389,7 @@ fun SettingsBottomSheet(
                         }
                     }
 
-                    val apkUrl = UrlResolver.buildApkDownloadUrl(state.baseUrl, remoteVer?.downloadUrl)
-                    Button(
-                        onClick = {
-                            val download = apkUrl ?: return@Button
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(download)).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(intent)
-                            }
-                        },
-                        enabled = apkUrl != null && remoteVer?.available == true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (hasNewer) MaterialTheme.colorScheme.primary else palette.chipBg,
-                            contentColor = if (hasNewer) MaterialTheme.colorScheme.onPrimary else palette.chipContent
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (hasNewer) {
-                                "发现新版本 v${remoteVer?.versionName} · 浏览器下载覆盖安装"
-                            } else {
-                                "从台式机下载最新 APK 安装包"
-                            }
-                        )
-                    }
+                    AppUpdateControls(state, onDownloadUpdate)
                 }
             }
 

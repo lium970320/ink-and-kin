@@ -6,10 +6,12 @@ import android.os.Build
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import com.inkandkin.lanchat.data.LanDiscoveryClient
 import com.inkandkin.lanchat.data.LanRealtimeHub
@@ -63,14 +65,14 @@ class InkAndKinApp : Application(), ImageLoaderFactory {
             override fun onStart(owner: LifecycleOwner) {
                 _isInForeground.value = true
                 if (sessionStore.isAuthenticated) {
-                    realtimeHub.ensureConnected()
+                    realtimeHub.onAppForegrounded()
                     LanConnectionService.syncServiceState(this@InkAndKinApp)
                 }
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 _isInForeground.value = false
-                if (!LanConnectionService.running) {
+                if (!LanConnectionService.runningOrStarting) {
                     realtimeHub.disconnect()
                 }
             }
@@ -117,6 +119,10 @@ class InkAndKinApp : Application(), ImageLoaderFactory {
         getSystemService(NotificationManager::class.java)?.cancelAll()
     }
 
+    fun clearImageMemoryCache() {
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+    }
+
     private fun lookupPersonaName(personaId: Int): String {
         return sessionStore.loadCachedPersonas()
             .firstOrNull { it.id == personaId }
@@ -127,8 +133,13 @@ class InkAndKinApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .okHttpClient(apiClient.mediaHttpClient)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.15)
+                    .build()
+            }
             .diskCachePolicy(CachePolicy.DISABLED)
-            .memoryCachePolicy(CachePolicy.DISABLED)
+            .memoryCachePolicy(CachePolicy.ENABLED)
             .components {
                 if (Build.VERSION.SDK_INT >= 28) {
                     add(ImageDecoderDecoder.Factory())
@@ -136,7 +147,7 @@ class InkAndKinApp : Application(), ImageLoaderFactory {
                     add(GifDecoder.Factory())
                 }
             }
-            .crossfade(true)
+            .crossfade(160)
             .build()
     }
 }

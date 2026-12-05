@@ -1,9 +1,15 @@
 package com.inkandkin.lanchat.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Lock
@@ -35,7 +42,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material.icons.outlined.WifiFind
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,6 +65,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -67,11 +80,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.inkandkin.lanchat.BuildConfig
+import com.inkandkin.lanchat.R
 import com.inkandkin.lanchat.data.SavedServer
 import com.inkandkin.lanchat.data.UrlResolver
 import com.inkandkin.lanchat.data.appLabel
 import com.inkandkin.lanchat.model.DiscoveredServer
 import com.inkandkin.lanchat.ui.InkAndKinUiState
+import com.inkandkin.lanchat.ui.components.QrScannerDialog
 import com.inkandkin.lanchat.ui.components.SavedServerList
 import com.inkandkin.lanchat.ui.theme.LocalInkAndKinPalette
 
@@ -85,13 +101,30 @@ fun PairingScreen(
     onSelectSavedServer: (SavedServer) -> Unit,
     onPingUrl: () -> Unit,
     onPairWithCode: () -> Unit,
-    onLoginWithPassword: (String, String) -> Unit
+    onLoginWithPassword: (String, String) -> Unit,
+    onScannedQr: (String) -> Unit,
+    onShowHint: (String) -> Unit
 ) {
     val palette = LocalInkAndKinPalette.current
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    val normalizedOriginKey = UrlResolver.normalizeBaseUrl(state.pairInputUrl)
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var username by rememberSaveable(state.pairInputUrl, state.pairInputKind) { mutableStateOf("") }
-    var password by remember(state.pairInputUrl, state.pairInputKind) { mutableStateOf("") }
+    var username by rememberSaveable(normalizedOriginKey, state.pairInputKind) { mutableStateOf("") }
+    var password by remember(normalizedOriginKey, state.pairInputKind) { mutableStateOf("") }
     var showPassword by rememberSaveable { mutableStateOf(false) }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onDismiss = { showQrScanner = false },
+            onResult = { rawText ->
+                showQrScanner = false
+                onScannedQr(rawText)
+            },
+            onErrorHint = onShowHint
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -102,65 +135,113 @@ fun PairingScreen(
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // 品牌抬头
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(top = 6.dp)
+            modifier = Modifier.padding(top = 4.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(48.dp)
+                shape = RoundedCornerShape(15.dp),
+                color = Color(0xFFF7F9FF),
+                border = BorderStroke(0.9.dp, palette.cardBorder),
+                shadowElevation = 2.dp,
+                modifier = Modifier.size(50.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Outlined.WifiFind,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(26.dp)
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_brand_mark),
+                        contentDescription = "书中人品牌标志",
+                        modifier = Modifier.size(34.dp)
                     )
                 }
             }
             Spacer(modifier = Modifier.width(14.dp))
             Column {
                 Text(
-                    text = "书中人直连",
+                    text = "书中人 · Mirrai",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "局域网零延迟 · 私密陪伴客户端",
+                    text = "双端全功能陪伴客户端 v${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.subtleText
                 )
             }
         }
 
-        // 扫码引导提示条
+        // 主推大卡片：内置相机扫码一键配对（弹簧按压缩放微动效）
+        val scanInteract = remember { MutableInteractionSource() }
+        val isScanPressed by scanInteract.collectIsPressedAsState()
+        val scanScale by animateFloatAsState(
+            targetValue = if (isScanPressed) 0.975f else 1f,
+            animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+            label = "scanCardScale"
+        )
+
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = palette.scenePaperBg,
-            border = BorderStroke(0.8.dp, palette.cardBorder),
-            modifier = Modifier.fillMaxWidth()
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = scanScale
+                    scaleY = scanScale
+                }
+                .clip(RoundedCornerShape(22.dp))
+                .clickable(
+                    interactionSource = scanInteract,
+                    indication = null,
+                    enabled = !state.isPairingBusy
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showQrScanner = true
+                }
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                palette.scenePaperBg.copy(alpha = 0.55f)
+                            )
+                        )
+                    )
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.QrCodeScanner,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "支持书中人和 Mirrai。用手机相机扫描服务器设置页的二维码，或在下方选择服务器并输入配对码。",
-                    style = MaterialTheme.typography.labelMedium.copy(lineHeight = 18.sp),
-                    color = palette.narrationText
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(46.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.QrCodeScanner,
+                            contentDescription = "打开扫码器",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(25.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "扫码一键配对连接",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "对准电脑设置页「手机直连」二维码（或从相册选截图），自动填入网址与配对码",
+                        style = MaterialTheme.typography.labelMedium.copy(lineHeight = 17.sp),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f)
+                    )
+                }
             }
         }
 
@@ -191,42 +272,80 @@ fun PairingScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "台式机局域网地址",
+                            text = "服务器局域网网址",
                             style = MaterialTheme.typography.titleMedium
                         )
                     }
 
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.chipBg,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(enabled = !state.isScanningLan) { onScanLan() }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // 一键粘贴剪贴板网址
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.chipBg,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    val clipText = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clipText.isNotEmpty()) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onUrlChange(clipText)
+                                        onShowHint("已粘贴剪贴板内容")
+                                    } else {
+                                        onShowHint("剪贴板为空，请先在网页点击复制连接网址")
+                                    }
+                                }
                         ) {
-                            if (state.isScanningLan) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 1.8.dp,
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentPaste,
+                                    contentDescription = "粘贴网址",
+                                    tint = palette.chipContent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "粘贴",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = palette.chipContent
                                 )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = "扫描局域网",
-                                    tint = palette.chipContent,
-                                    modifier = Modifier.size(15.dp)
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.chipBg,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !state.isScanningLan) { onScanLan() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (state.isScanningLan) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = palette.chipContent
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = "扫描局域网",
+                                        tint = palette.chipContent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (state.isScanningLan) "探测中…" else "自动探测",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.chipContent
                                 )
                             }
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = if (state.isScanningLan) "探测中…" else "自动探测",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.chipContent
-                            )
                         }
                     }
                 }
@@ -291,7 +410,7 @@ fun PairingScreen(
                     }
                 } else if (!state.isScanningLan) {
                     Text(
-                        text = "暂未收到 UDP 广播响应，可直接输入台式机局域网 IP（如 192.168.1.10:3000）",
+                        text = "未收到广播响应时，可在电脑设置页点击复制连接网址后粘贴至下方，或直接用上方扫码。",
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.subtleText
                     )
@@ -383,7 +502,7 @@ fun PairingScreen(
                         value = state.pairInputCode,
                         onValueChange = onCodeChange,
                         label = { Text("6 位配对码") },
-                        placeholder = { Text("输入台式机显示的 6 位数字") },
+                        placeholder = { Text("输入电脑显示的 6 位数字") },
                         leadingIcon = {
                             Icon(imageVector = Icons.Outlined.Key, contentDescription = null)
                         },

@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,9 +42,14 @@ class VoiceRecorderManager(private val context: Context) {
     private val _elapsedSeconds = MutableStateFlow(0)
     val elapsedSeconds: StateFlow<Int> = _elapsedSeconds.asStateFlow()
 
+    @Volatile
+    private var encodingInProgress: Boolean = false
+
     fun startRecording(): Boolean {
+        if (encodingInProgress) return false
         cancelRecording()
         val targetFile = File(context.cacheDir, "ink_and_kin_voice_${System.currentTimeMillis()}.m4a")
+        var createdRecorder: MediaRecorder? = null
         return try {
             val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
@@ -51,12 +57,14 @@ class VoiceRecorderManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
+            createdRecorder = mr
             mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             mr.setAudioSamplingRate(44100)
             mr.setAudioEncodingBitRate(96000)
             mr.setAudioChannels(1)
+            mr.setMaxDuration(60_000)
             mr.setOutputFile(targetFile.absolutePath)
             mr.prepare()
             mr.start()
@@ -73,53 +81,67 @@ class VoiceRecorderManager(private val context: Context) {
                     val amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
                     val normalized = (amp / 18000f).coerceIn(0.08f, 1f)
                     _amplitude.value = normalized
-                    _elapsedSeconds.value = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt()
+                    _elapsedSeconds.value = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtMost(60)
                     delay(80L)
                 }
             }
             true
         } catch (_: Exception) {
+            runCatching { createdRecorder?.reset() }
+            runCatching { createdRecorder?.release() }
             runCatching { targetFile.delete() }
             cleanupInternal()
             false
         }
     }
 
-    suspend fun stopAndEncode(): Result<RecordedVoicePayload> = withContext(Dispatchers.IO) {
+    suspend fun stopAndEncode(): Result<RecordedVoicePayload> {
         val mr = recorder
         val file = outputFile
         val durationMs = System.currentTimeMillis() - startedAtMs
         cleanupStateOnly()
 
         if (mr == null || file == null) {
-            return@withContext Result.failure(IllegalStateException("录音尚未开始"))
+            return Result.failure(IllegalStateException("录音尚未开始"))
         }
 
-        val stoppedCleanly = try {
-            mr.stop()
-            true
-        } catch (_: Exception) {
-            false
+        encodingInProgress = true
+        return try {
+            withContext(Dispatchers.IO) {
+                val stoppedCleanly = try {
+                    mr.stop()
+                    true
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    runCatching { mr.reset() }
+                    runCatching { mr.release() }
+                }
+
+                if (!stoppedCleanly || durationMs < 750L || !file.exists() || file.length() < 256L) {
+                    runCatching { file.delete() }
+                    return@withContext Result.failure(IllegalStateException("说话时间太短"))
+                }
+
+                try {
+                    val bytes = file.readBytes()
+                    runCatching { file.delete() }
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    val secs = (durationMs / 1000.0).roundToInt().coerceIn(1, 60)
+                    Result.success(RecordedVoicePayload(audioBase64 = b64, durationSeconds = secs))
+                } catch (e: Exception) {
+                    runCatching { file.delete() }
+                    Result.failure(e)
+                }
+            }
         } finally {
-            runCatching { mr.reset() }
-            runCatching { mr.release() }
+            encodingInProgress = false
         }
+    }
 
-        if (!stoppedCleanly || durationMs < 750L || !file.exists() || file.length() < 256L) {
-            runCatching { file.delete() }
-            return@withContext Result.failure(IllegalStateException("说话时间太短"))
-        }
-
-        return@withContext try {
-            val bytes = file.readBytes()
-            runCatching { file.delete() }
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            val secs = (durationMs / 1000.0).roundToInt().coerceAtLeast(1)
-            Result.success(RecordedVoicePayload(audioBase64 = b64, durationSeconds = secs))
-        } catch (e: Exception) {
-            runCatching { file.delete() }
-            Result.failure(e)
-        }
+    fun release() {
+        cancelRecording()
+        scope.cancel()
     }
 
     fun cancelRecording() {

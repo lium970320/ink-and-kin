@@ -4,7 +4,6 @@ import android.net.Uri
 import com.inkandkin.lanchat.model.AuthExchangeResponseDto
 import com.inkandkin.lanchat.model.MessagesPageResponseDto
 import com.inkandkin.lanchat.model.MobileMessageDto
-import com.inkandkin.lanchat.model.MobilePingDto
 import com.inkandkin.lanchat.model.MobileServerKind
 import com.inkandkin.lanchat.model.MobileSettingsDto
 import com.inkandkin.lanchat.model.MobileVersionDto
@@ -32,6 +31,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -41,7 +42,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class AuthExpiredException(message: String = "登录凭证已过期，请重新配对") : IOException(message)
-class ApiRequestException(val statusCode: Int, message: String) : IOException(message)
+open class ApiRequestException(val statusCode: Int, message: String) : IOException(message)
 
 class InkAndKinApiClient(private val sessionStore: SessionStore) {
 
@@ -55,8 +56,11 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+    private val sharedConnectionPool = ConnectionPool(5, 4, TimeUnit.SECONDS)
+
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .connectionPool(sharedConnectionPool)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
@@ -64,21 +68,26 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         .followSslRedirects(false)
         .build()
 
-    val mediaHttpClient: OkHttpClient = okHttpClient.newBuilder().addInterceptor { chain ->
-        val media = chain.request()
-        val builder = media.newBuilder().removeHeader("Authorization")
-        val session = sessionStore.snapshot()
-        val origin = session?.baseUrl?.toHttpUrlOrNull()
-        if (session != null && origin != null && UrlResolver.hasSameOrigin(origin, media.url) &&
-            media.url.encodedPath.startsWith("/uploads/")
-        ) {
-            verifyCurrentSessionOrigin(session)
-            builder.header("Authorization", "Bearer ${session.token}")
+    val mediaHttpClient: OkHttpClient = okHttpClient.newBuilder()
+        .dispatcher(Dispatcher().apply { maxRequestsPerHost = 6 })
+        .addInterceptor { chain ->
+            val media = chain.request()
+            val builder = media.newBuilder().removeHeader("Authorization")
+            val session = sessionStore.snapshot()
+            val origin = session?.baseUrl?.toHttpUrlOrNull()
+            if (session != null && origin != null && UrlResolver.hasSameOrigin(origin, media.url) &&
+                media.url.encodedPath.startsWith("/uploads/")
+            ) {
+                verifyCurrentSessionOrigin(session)
+                builder.header("Authorization", "Bearer ${session.token}")
+            }
+            chain.proceed(builder.build())
         }
-        chain.proceed(builder.build())
-    }.build()
+        .build()
 
     private val pingClient: OkHttpClient = okHttpClient.newBuilder()
+        .dispatcher(Dispatcher())
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
         .connectTimeout(1600, TimeUnit.MILLISECONDS)
         .readTimeout(1800, TimeUnit.MILLISECONDS)
         .callTimeout(2500, TimeUnit.MILLISECONDS)
@@ -87,13 +96,37 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
 
     private val probeJson = Json { ignoreUnknownKeys = true }
 
+    // 快速发现与已配置连接分开：Wi-Fi 唤醒、短时拥塞不再受 2.5 秒发现预算限制，且使用独立零复用连接池避免撞上陈旧僵尸套接字。
+    private val identityProbe = ServerIdentityProbe(okHttpClient.newBuilder()
+        .dispatcher(Dispatcher())
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build())
+    private val discoveryProbe = ServerIdentityProbe(pingClient, attempts = 1)
+    private val identityVerifier = ServerIdentityVerifier(sessionStore::isCurrent, identityProbe::probe)
+
     private val authenticationClient: OkHttpClient = okHttpClient.newBuilder()
+        .dispatcher(Dispatcher())
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
         .retryOnConnectionFailure(false)
         .build()
 
-    private val turnClient: OkHttpClient = okHttpClient.newBuilder()
+    // 发送消息使用独立零复用连接池并携带 Connection: close，彻底避免复用 Node/中继已静默关闭的 Keep-Alive 连接造成“首次发送必失败”
+    internal val turnClient: OkHttpClient = okHttpClient.newBuilder()
+        .dispatcher(Dispatcher())
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val req = chain.request().newBuilder()
+                .header("Connection", "close")
+                .build()
+            chain.proceed(req)
+        }
         .build()
 
     /** 探测不携带任何会话数据，返回可识别的服务身份与延迟。 */
@@ -102,19 +135,8 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
     internal fun probeBlocking(serverUrl: String): ServerProbe? {
         val base = UrlResolver.normalizeBaseUrl(serverUrl)
         if (base.isEmpty()) return null
-        val start = System.nanoTime()
         return try {
-            val req = Request.Builder()
-                .url("$base/api/mobile/ping")
-                .get()
-                .build()
-            pingClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val payload = probeJson.decodeFromString<MobilePingDto>(resp.peekBody(16_384L).string())
-                val kind = MobileProtocol.recognizePing(payload) ?: return@use null
-                val latency = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
-                ServerProbe(kind, latency)
-            }
+            discoveryProbe.probe(base)
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -236,7 +258,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         text: String,
         clientMsgId: String?,
         replyToMessageId: Long?
-    ): List<MobileMessageDto> = withContext(Dispatchers.IO) {
+    ): SendMessageReceipt = withContext(Dispatchers.IO) {
         val bodyStr = json.encodeToString(
             SendTextRequestDto(
                 text = text,
@@ -250,7 +272,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
             bodyJson = bodyStr,
             client = turnClient
         )
-        extractMessagesFromSendResponse(raw)
+        decodeSendMessageReceipt(json, raw, extractMessagesFromSendResponse(raw))
     }
 
     /**
@@ -262,7 +284,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         durationSeconds: Int,
         clientMsgId: String,
         replyToMessageId: Long?
-    ): List<MobileMessageDto> = withContext(Dispatchers.IO) {
+    ): SendMessageReceipt = withContext(Dispatchers.IO) {
         val bodyStr = json.encodeToString(
             SendVoiceRequestDto(
                 audioBase64 = audioBase64,
@@ -279,7 +301,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
             bodyJson = bodyStr,
             client = turnClient
         )
-        extractMessagesFromSendResponse(raw)
+        decodeSendMessageReceipt(json, raw, extractMessagesFromSendResponse(raw))
     }
 
     /**
@@ -293,7 +315,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         caption: String? = null,
         clientMsgId: String,
         replyToMessageId: Long?
-    ): List<MobileMessageDto> = withContext(Dispatchers.IO) {
+    ): SendMessageReceipt = withContext(Dispatchers.IO) {
         val bodyStr = json.encodeToString(
             SendImageRequestDto(
                 imageBase64 = imageBase64,
@@ -310,7 +332,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
             bodyJson = bodyStr,
             client = turnClient
         )
-        extractMessagesFromSendResponse(raw)
+        decodeSendMessageReceipt(json, raw, extractMessagesFromSendResponse(raw))
     }
 
     /**
@@ -386,14 +408,15 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         }
 
     /**
-     * GET /api/mobile/version
+     * GET /api/mobile/version（同时支持书中人与 Mirrai 服务端更新检测）
      */
     suspend fun getVersion(kind: MobileServerKind = MobileServerKind.INK_AND_KIN): MobileVersionDto = withContext(Dispatchers.IO) {
-        if (kind == MobileServerKind.MIRRAI) return@withContext MobileVersionDto(available = false)
         val base = requireBaseUrl()
-        if (probeBlocking(base)?.kind != MobileServerKind.INK_AND_KIN) {
+        val session = sessionStore.snapshot() ?: throw IOException("请先连接服务器再检查更新。")
+        if (session.kind != kind) {
             return@withContext MobileVersionDto(available = false)
         }
+        verifyCurrentSessionOrigin(session)
         val raw = executeJson(
             url = "$base/api/mobile/version",
             method = "GET",
@@ -414,7 +437,7 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         runCatching {
             val root = json.parseToJsonElement(raw)
             if (root is JsonObject) {
-                listOf("userMessage", "message").forEach { key ->
+                listOf("userMessage", "assistantMessage", "message").forEach { key ->
                     val el = root[key]
                     if (el is JsonObject && el["id"] != null) {
                         runCatching { json.decodeFromJsonElement<MobileMessageDto>(el) }
@@ -441,23 +464,25 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         return result.distinctBy { it.id }
     }
 
-    private fun requireBaseUrl(): String {
+    internal fun requireBaseUrl(): String {
         val base = UrlResolver.normalizeBaseUrl(sessionStore.baseUrl)
         if (base.isBlank()) throw IOException("尚未配置局域网服务端地址")
         return base
     }
 
-    private fun executeJson(
+    internal fun executeJson(
         url: String,
         method: String,
         bodyJson: String? = null,
         includeAuth: Boolean = true,
-        client: OkHttpClient = okHttpClient
+        client: OkHttpClient = okHttpClient,
+        expectedSession: MobileSession? = null
     ): String {
         val target = url.toHttpUrlOrNull() ?: throw IOException("服务端地址无效")
         val reqBuilder = Request.Builder().url(target)
         if (includeAuth) {
-            val session = sessionStore.snapshot() ?: throw IOException("请先配对或登录")
+            val session = expectedSession ?: requireSessionSnapshot()
+            if (!sessionStore.isCurrent(session)) throw IOException("连接已切换，请重新打开当前页面。")
             val origin = session.baseUrl.toHttpUrlOrNull() ?: throw IOException("已登录地址无效")
             if (!UrlResolver.hasSameOrigin(origin, target)) throw IOException("服务器已切换，请重新登录")
             verifyCurrentSessionOrigin(session)
@@ -475,8 +500,10 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
             else -> throw IllegalArgumentException("Unsupported HTTP method: $method")
         }
 
+        if (expectedSession != null && !sessionStore.isCurrent(expectedSession)) throw IOException("连接已切换，请重新打开当前页面。")
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
+            if (expectedSession != null && !sessionStore.isCurrent(expectedSession)) throw IOException("连接已切换，请重新打开当前页面。")
             if (resp.code == 401) {
                 throw AuthExpiredException(extractErrorMessage(text) ?: "配对状态已失效，请重新连接")
             }
@@ -488,12 +515,12 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         }
     }
 
-    private fun verifyCurrentSessionOrigin(session: MobileSession) {
-        if (probeBlocking(session.baseUrl)?.kind != session.kind) {
-            throw IOException("无法核对当前地址的服务器身份，请检查连接。")
-        }
-        if (!sessionStore.isCurrent(session)) throw IOException("当前会话已切换。")
-    }
+    internal fun verifyCurrentSessionOrigin(session: MobileSession) = identityVerifier.verify(session)
+
+    internal fun requireSessionSnapshot(): MobileSession = sessionStore.snapshot() ?: throw IOException("请先配对或登录")
+    internal fun currentSessionSnapshot(): MobileSession? = sessionStore.snapshot()
+
+    internal fun invalidateServerIdentity() = identityVerifier.invalidate()
 
     internal suspend fun revokeDeviceSession(
         session: MobileSession, kind: MobileServerKind, deviceId: String
@@ -537,8 +564,16 @@ class InkAndKinApiClient(private val sessionStore: SessionStore) {
         }
     }
 
+    internal fun evictIdleConnections() {
+        runCatching { sharedConnectionPool.evictAll() }
+    }
+
     fun cancelPendingRequests() {
+        invalidateServerIdentity()
+        evictIdleConnections()
         okHttpClient.dispatcher.cancelAll()
+        mediaHttpClient.dispatcher.cancelAll()
+        turnClient.dispatcher.cancelAll()
     }
 
     private fun extractErrorMessage(raw: String): String? {

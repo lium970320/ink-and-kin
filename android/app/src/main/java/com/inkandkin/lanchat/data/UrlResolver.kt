@@ -7,7 +7,22 @@ import com.inkandkin.lanchat.model.UdpDiscoverResponseDto
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-data class PairDeepLinkPayload(val serverUrl: String, val code: String, val kind: MobileServerKind)
+data class PairDeepLinkPayload(
+    val serverUrl: String,
+    val code: String,
+    val kind: MobileServerKind?
+)
+
+sealed class ScannedQrPayload {
+    data class Pair(
+        val serverUrl: String,
+        val code: String,
+        val kind: MobileServerKind?
+    ) : ScannedQrPayload()
+
+    data class ServerOnly(val serverUrl: String) : ScannedQrPayload()
+    data class CodeOnly(val code: String) : ScannedQrPayload()
+}
 
 object MobileProtocol {
     const val VERSION = 1
@@ -36,13 +51,17 @@ object MobileProtocol {
 }
 
 object UrlResolver {
+    private val sixDigitCode = Regex("[0-9]{6}")
+
     private fun isLanHost(host: String): Boolean {
-        if (host == "localhost" || host.endsWith(".local")) return true
-        if (host.contains(':')) {
-            return host == "::1" || host.startsWith("fc") || host.startsWith("fd") ||
-                listOf("fe8", "fe9", "fea", "feb").any { host.startsWith(it) }
+        val lower = host.lowercase()
+        if (lower == "localhost" || lower.endsWith(".local") || lower.endsWith(".ts.net")) return true
+        if (!lower.contains('.') && !lower.contains(':') && lower.isNotEmpty()) return true
+        if (lower.contains(':')) {
+            return lower == "::1" || lower.startsWith("fc") || lower.startsWith("fd") ||
+                listOf("fe8", "fe9", "fea", "feb").any { lower.startsWith(it) }
         }
-        val octets = host.split('.').map { it.toIntOrNull() ?: return false }
+        val octets = lower.split('.').map { it.toIntOrNull() ?: return false }
         if (octets.size != 4 || octets.any { it !in 0..255 }) return false
         val first = octets[0]
         val second = octets[1]
@@ -56,13 +75,35 @@ object UrlResolver {
 
     fun normalizeBaseUrl(rawInput: String): String {
         val input = rawInput.trim()
+        if (input.isEmpty()) return ""
         val hasScheme = input.contains("://")
-        val text = if (hasScheme) input else "http://$input"
+        val text = if (hasScheme) input else {
+            val probeHttp = "http://$input".toHttpUrlOrNull()
+            if (probeHttp != null && !isLanHost(probeHttp.host)) "https://$input" else "http://$input"
+        }
         val http = text.toHttpUrlOrNull() ?: return ""
         if (!isAllowedHttpUrl(http) || http.encodedPath != "/" || http.encodedQuery != null || http.fragment != null) return ""
         val explicitPort = Uri.parse(text).port != -1
-        val normalized = if (!hasScheme && !explicitPort) http.newBuilder().port(3000).build() else http
+        val normalized = if (!hasScheme && !explicitPort && !http.isHttps) http.newBuilder().port(3000).build() else http
         return normalized.toString().trimEnd('/')
+    }
+
+    /**
+     * 从包含任意路径或参数的 HTTP(S) URL 中安全提取 origin（scheme://host[:port]）
+     */
+    fun extractServerOrigin(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val hasScheme = trimmed.contains("://")
+        val candidate = if (hasScheme) trimmed else "http://$trimmed"
+        val http = candidate.toHttpUrlOrNull() ?: return ""
+        if (!isAllowedHttpUrl(http)) return ""
+        val originOnly = HttpUrl.Builder()
+            .scheme(http.scheme)
+            .host(http.host)
+            .port(http.port)
+            .build()
+        return originOnly.toString().trimEnd('/')
     }
 
     fun hasSameOrigin(left: HttpUrl, right: HttpUrl): Boolean =
@@ -90,14 +131,66 @@ object UrlResolver {
     }
 
     fun parsePairDeepLink(uri: Uri?): PairDeepLinkPayload? {
-        if (uri == null || !uri.isHierarchical || uri.host != "pair") return null
-        val kind = MobileServerKind.fromService(uri.scheme) ?: return null
-        val server = normalizeBaseUrl(uri.getQueryParameter("url").orEmpty())
-        val code = uri.getQueryParameter("code").orEmpty()
-        if (server.isEmpty() || !code.matches(Regex("[0-9]{6}"))) return null
-        return PairDeepLinkPayload(server, code, kind)
+        if (uri == null || !uri.isHierarchical) return null
+        val scheme = uri.scheme?.lowercase().orEmpty()
+
+        // 1) mirrai://pair?url=...&code=123456 或 ink-and-kin://pair?url=...&code=123456
+        if (uri.host == "pair") {
+            val kind = MobileServerKind.fromService(scheme) ?: return null
+            val server = normalizeBaseUrl(uri.getQueryParameter("url").orEmpty())
+            val code = uri.getQueryParameter("code").orEmpty().trim()
+            if (server.isEmpty() || !code.matches(sixDigitCode)) return null
+            return PairDeepLinkPayload(server, code, kind)
+        }
+
+        // 2) http(s)://<host>:<port>/api/mobile/pair/landing?code=123456
+        if (scheme == "http" || scheme == "https") {
+            val path = uri.path.orEmpty()
+            val code = uri.getQueryParameter("code").orEmpty().trim()
+            if (path.contains("/api/mobile/pair/landing") && code.matches(sixDigitCode)) {
+                val origin = extractServerOrigin(uri.toString())
+                if (origin.isNotEmpty()) {
+                    return PairDeepLinkPayload(origin, code, null)
+                }
+            }
+        }
+        return null
     }
 
     fun parsePairDeepLink(raw: String?): PairDeepLinkPayload? =
-        raw?.let { parsePairDeepLink(Uri.parse(it.trim())) }
+        raw?.trim()?.takeIf { it.isNotEmpty() }?.let { parsePairDeepLink(Uri.parse(it)) }
+
+    /**
+     * 解析相机或相册扫描出的二维码内容：
+     * - 支持 mirrai://pair?... / ink-and-kin://pair?...
+     * - 支持网页端生成的 /api/mobile/pair/landing?code=123456
+     * - 支持网页端生成的 /api/mobile/download/apk 或纯服务器网址
+     * - 支持纯 6 位配对码
+     */
+    fun parseScannedQr(raw: String?): ScannedQrPayload? {
+        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (text.matches(sixDigitCode)) {
+            return ScannedQrPayload.CodeOnly(text)
+        }
+
+        parsePairDeepLink(text)?.let { pair ->
+            return ScannedQrPayload.Pair(pair.serverUrl, pair.code, pair.kind)
+        }
+
+        val normalizedDirect = normalizeBaseUrl(text)
+        if (normalizedDirect.isNotEmpty()) {
+            return ScannedQrPayload.ServerOnly(normalizedDirect)
+        }
+
+        val extractedOrigin = extractServerOrigin(text)
+        if (extractedOrigin.isNotEmpty()) {
+            val uri = runCatching { Uri.parse(text) }.getOrNull()
+            val codeParam = uri?.getQueryParameter("code")?.trim().orEmpty()
+            if (codeParam.matches(sixDigitCode)) {
+                return ScannedQrPayload.Pair(extractedOrigin, codeParam, null)
+            }
+            return ScannedQrPayload.ServerOnly(extractedOrigin)
+        }
+        return null
+    }
 }
